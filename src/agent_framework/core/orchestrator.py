@@ -21,7 +21,7 @@ class AgentOrchestrator:
         self,
         provider: LLMProvider,
         executor: ToolExecutor,
-        max_iterations: int = 10,
+        max_iterations: int = 20,
     ):
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1")
