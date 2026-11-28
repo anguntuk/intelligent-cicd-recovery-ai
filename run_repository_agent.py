@@ -183,7 +183,7 @@ def main() -> int:
     provider = GroqProvider(model=model)
     orchestrator = AgentOrchestrator(
         provider=provider,
-        tool_executor=executor,
+        executor=executor,
         max_iterations=8,
     )
 

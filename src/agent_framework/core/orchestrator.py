@@ -27,7 +27,7 @@ class AgentOrchestrator:
             raise ValueError("max_iterations must be at least 1")
 
         self.provider = provider
-        self.tool_executor = executor
+        self.executor = executor
         self.max_iterations = max_iterations
 
     def run(self, state: AgentState) -> AgentState:
@@ -47,7 +47,7 @@ class AgentOrchestrator:
             try:
                 response = self.provider.generate_response(
                     messages=state.messages,
-                    tools=self.tool_executor.get_definitions(),
+                    tools=self.executor.get_definitions(),
                 )
 
             except Exception as exc:
@@ -68,7 +68,7 @@ class AgentOrchestrator:
 
                     try:
                         # 5. Execute the requested Python tool
-                        tool_result = self.tool_executor.execute(tool_call)
+                        tool_result = self.executor.execute(tool_call)
 
                         tool_content = json.dumps(
                             tool_result.to_dict(),
