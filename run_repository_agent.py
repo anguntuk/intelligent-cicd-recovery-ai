@@ -184,7 +184,7 @@ def main() -> int:
     orchestrator = AgentOrchestrator(
         provider=provider,
         executor=executor,
-        max_iterations=8,
+        max_iterations=20,
     )
 
     system_prompt = """You are a read-only CI/CD repository investigation agent.
