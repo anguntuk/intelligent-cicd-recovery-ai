@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_framework.core import state
 from agent_framework.core.models import AgentMessage, MessageRole
 from agent_framework.core.orchestrator import AgentOrchestrator
 from agent_framework.core.state import AgentState
@@ -210,6 +211,21 @@ and (5) validation steps an engineer should perform. Recommendations are advisor
     print(f"Repository: {repo_root}")
     print(f"Provider: Groq; model: {model}")
     orchestrator.run(state)
+    print("\n========== AGENT DIAGNOSTICS ==========")
+
+    print("Status:", state.status)
+    print("Stop reason:", state.stop_reason)
+    print("Interactions:", state.iteration)
+    print("Final answer:", repr(state.final_answer))
+
+    last_message = state.messages[-1] if state.messages else None
+
+    if last_message:
+        print("Last message role:", last_message.role.value)
+        print("Last message has content:", bool(last_message.content))
+        print("Last message tool calls:", len(last_message.tool_calls))
+
+        print("=======================================")
 
     status = getattr(state.status, "value", str(state.status))
     final_answer = state.final_answer or "The agent did not produce a final investigation answer."
@@ -231,6 +247,7 @@ and (5) validation steps an engineer should perform. Recommendations are advisor
         "commit_performed": False,
         "push_performed": False,
         "ci_retry_triggered": False,
+        "stop_reason": state.stop_reason,
     }
 
     json_path = output_dir / "investigation.json"
@@ -254,6 +271,7 @@ and (5) validation steps an engineer should perform. Recommendations are advisor
         f"- Provider/model: `{investigation['provider']}` / `{model}`",
         f"- Agent status: `{status}`",
         f"- LLM interactions: `{state.iteration}`",
+        f"- Stop reason: `{state.stop_reason or 'None'}`",
         "",
         "## Tools executed",
         "",
