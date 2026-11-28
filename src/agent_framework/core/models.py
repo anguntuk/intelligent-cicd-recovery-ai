@@ -1,0 +1,91 @@
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class MessageRole(str, Enum):
+    SYSTEM = "system"
+    USER = "user"
+    ASSISTANT = "assistant"
+    TOOL = "tool"
+
+class FinishReason(str, Enum):
+    STOP = "stop"
+    TOOL_CALLS = "tool_calls"
+    LENGTH = "length"
+    CONTENT_FILTER = "content_filter"
+    ERROR = "error"
+    UNKNOWN = "unknown"
+
+@dataclass(frozen=True)
+class TokenUsage:
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class AgentMessage:
+    role: MessageRole
+    content: str | None = None
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    tool_call_id: str | None = None
+    name: str | None = None
+
+
+@dataclass
+class AgentResponse:
+    message: AgentMessage
+    finish_reason: FinishReason = FinishReason.UNKNOWN
+    usage: TokenUsage = field(default_factory=TokenUsage)
+
+
+class ToolExecutionStatus(str, Enum):
+    SUCCEEDED = "succeeded"
+    REJECTED = "rejected"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ToolExecutionResult:
+    tool_call_id: str
+    tool_name: str
+    status: ToolExecutionStatus
+
+    output: Any = None
+
+    error_type: str | None = None
+    error_message: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+
+        error = None
+
+        if self.error_type is not None:
+            error = {
+                "type": self.error_type,
+                "message": self.error_message,
+            }
+
+        return {
+            "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name,
+            "status": self.status.value,
+            "output": self.output,
+            "error": error,
+        }
+
+
+@dataclass(frozen=True)
+class ToolDefinition:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
