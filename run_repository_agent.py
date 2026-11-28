@@ -186,6 +186,7 @@ def main() -> int:
         provider=provider,
         executor=executor,
         max_iterations=20,
+        max_tool_calls=8,
     )
 
     system_prompt = """You are a read-only CI/CD repository investigation agent.
