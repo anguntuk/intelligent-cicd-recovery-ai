@@ -3,6 +3,7 @@ import time
 from typing import Any
 
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
 
 from agent_framework.core.models import (
     ToolCall,
@@ -12,6 +13,7 @@ from agent_framework.core.models import (
 )
 
 from agent_framework.safety.policy import SafetyPolicy
+from agent_framework.safety.repository_access import redact_sensitive_text
 from agent_framework.tools.audit import (
     AuditStatus,
     AuthorizationDecision,
@@ -19,6 +21,31 @@ from agent_framework.tools.audit import (
     ToolAuditLogger,
 )
 from agent_framework.tools.registry import ToolRegistry
+
+
+def _safe_tool_error_message(tool_name: str, exc: Exception) -> str:
+    """Expose actionable, sanitized errors for repository inspection tools."""
+
+    # jsonschema.ValidationError is intentionally handled without echoing the
+    # rejected value; model-generated arguments may contain sensitive data.
+    if isinstance(exc, ValidationError):
+        field_path = ".".join(str(part) for part in exc.absolute_path)
+        location = f" at '{field_path}'" if field_path else ""
+        return (
+            f"Invalid arguments{location} for tool '{tool_name}'. "
+            "Check required fields and parameter types."
+        )
+
+    # InspectFileTool raises controlled ValueError/TypeError messages for
+    # expected path, encoding and pagination problems. Redact before returning
+    # the reason to the agent; never expose arbitrary exception strings from
+    # other tools.
+    if tool_name == "inspect_file" and isinstance(exc, (ValueError, TypeError)):
+        detail = redact_sensitive_text(str(exc)).strip()
+        if detail:
+            return detail[:500]
+
+    return "Unexpected tool execution error. Check sanitized diagnostics."
 
 
 class ToolExecutor:
@@ -186,9 +213,7 @@ class ToolExecutor:
                 tool_name=tool_call.name,
                 status=ToolExecutionStatus.FAILED,
                 error_type=type(exc).__name__,
-                error_message=(
-                    "Tool validation or execution failed."
-                ),
+                error_message=_safe_tool_error_message(tool.name, exc),
             )
 
         # 5. Record successful execution
