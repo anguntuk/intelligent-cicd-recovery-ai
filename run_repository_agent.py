@@ -242,7 +242,7 @@ INVESTIGATION QUALITY
 
 Return: (1) failure summary, (2) likely root cause, (3) evidence, (4) recommended fix,
 (5) validation steps an engineer should perform, and (6) remaining uncertainty. Recommendations
-are advisory only; no remediation or repository write action is authorized."""
+are advisory only; no remediation or repository write action is authorized. """
 
     state = AgentState(messages=[
         AgentMessage(role=MessageRole.SYSTEM, content=system_prompt),
