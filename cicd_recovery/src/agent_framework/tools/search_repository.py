@@ -1,4 +1,4 @@
-"""Read-only tool for searching text inside repository files."""
+"""Read-only, paginated search across UTF-8 text files in a repository."""
 
 from __future__ import annotations
 
@@ -25,6 +25,16 @@ SEARCH_REPOSITORY_SCHEMA = {
             "type": "string",
             "description": "Optional repository directory to search within",
         },
+        "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Zero-based offset into matching lines. Use next_offset from the prior page.",
+        },
+        "page_size": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Number of matching lines to return in this response. This is a page size, not a total-result cap; continue while has_more is true.",
+        },
     },
     "required": ["query"],
     "additionalProperties": False,
@@ -32,7 +42,7 @@ SEARCH_REPOSITORY_SCHEMA = {
 
 
 class SearchRepositoryTool(BaseTool):
-    """Search bounded UTF-8 text files and return sanitized matching lines."""
+    """Search repository text line-by-line without a file-size or total-match cap."""
 
     IGNORED_DIRECTORIES = {
         ".git",
@@ -42,33 +52,30 @@ class SearchRepositoryTool(BaseTool):
         ".pytest_cache",
         ".terraform",
     }
-    MAX_FILE_SIZE_BYTES = 256 * 1024
-    MAX_RESULTS = 100
-    MAX_MATCH_LINE_LENGTH = 1000
+    DEFAULT_PAGE_SIZE = 100
 
     def __init__(self, repo_root: str):
         resolved_root = Path(repo_root).resolve()
-
         if not resolved_root.exists():
             raise ValueError("Repository root does not exist")
         if not resolved_root.is_dir():
             raise ValueError("Repository root is not a directory")
 
         self._repo_root = resolved_root
-
         super().__init__(
             name="search_repository",
             description=(
-                "Search text across files inside the repository; excludes "
-                "generated and sensitive paths and redacts common secrets"
+                "Search text across UTF-8 repository files line-by-line. "
+                "Search results are paginated, with no total-match or file-size "
+                "cap. Use next_offset until has_more is false. Generated and "
+                "sensitive paths are excluded and common secrets are redacted."
             ),
             parameters_schema=SEARCH_REPOSITORY_SCHEMA,
             access_level=ToolAccessLevel.READ_ONLY,
+            cacheable=True,
         )
 
     def execute(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Search recursively and return bounded, redacted matching lines."""
-
         if not isinstance(arguments, dict):
             raise TypeError("Arguments must be a dictionary")
 
@@ -83,6 +90,14 @@ class SearchRepositoryTool(BaseTool):
             relative_path_value = "."
         if not isinstance(relative_path_value, str):
             raise ValueError("relative_path must be a string")
+
+        offset = arguments.get("offset", 0)
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+
+        page_size = arguments.get("page_size", self.DEFAULT_PAGE_SIZE)
+        if type(page_size) is not int or page_size < 1:
+            raise ValueError("page_size must be a positive integer")
 
         relative_path = Path(relative_path_value)
         if relative_path.is_absolute():
@@ -101,12 +116,14 @@ class SearchRepositoryTool(BaseTool):
         selected_relative = search_dir.relative_to(self._repo_root)
         if is_sensitive_path(selected_relative):
             raise ValueError("Search directory is sensitive and cannot be accessed")
-
         if not search_dir.exists() or not search_dir.is_dir():
             raise ValueError("Search path does not exist or is not a directory")
 
         matches: list[dict[str, Any]] = []
-        limit_reached = False
+        matches_skipped = 0
+        files_scanned = 0
+        has_more = False
+        stop_search = False
 
         def raise_walk_error(error: OSError) -> None:
             raise error
@@ -119,12 +136,11 @@ class SearchRepositoryTool(BaseTool):
         ):
             current_directory = Path(current_root)
 
-            # Prune excluded, sensitive, or symlinked directories before descent.
             filtered_directories: list[str] = []
             for directory_name in dirnames:
-                directory_path = current_directory / directory_name
                 if directory_name in self.IGNORED_DIRECTORIES:
                     continue
+                directory_path = current_directory / directory_name
                 if directory_path.is_symlink():
                     continue
                 try:
@@ -137,12 +153,10 @@ class SearchRepositoryTool(BaseTool):
                 if is_sensitive_path(relative_directory):
                     continue
                 filtered_directories.append(directory_name)
-
             dirnames[:] = sorted(filtered_directories)
 
             for filename in sorted(filenames):
                 file_path = current_directory / filename
-
                 if file_path.is_symlink() or not file_path.is_file():
                     continue
 
@@ -157,50 +171,51 @@ class SearchRepositoryTool(BaseTool):
                 if is_sensitive_path(relative_file):
                     continue
 
+                files_scanned += 1
                 try:
-                    file_size = resolved_file.stat().st_size
-                    if file_size > self.MAX_FILE_SIZE_BYTES:
-                        continue
-
+                    # Stream lines; do not skip files based on their total size.
                     with resolved_file.open("r", encoding="utf-8") as stream:
                         for line_number, raw_line in enumerate(stream, start=1):
-                            # Match against original content, but only return
-                            # the best-effort-redacted representation.
                             if normalized_query not in raw_line.casefold():
                                 continue
 
-                            if len(matches) >= self.MAX_RESULTS:
-                                limit_reached = True
+                            if matches_skipped < offset:
+                                matches_skipped += 1
+                                continue
+
+                            if len(matches) >= page_size:
+                                has_more = True
+                                stop_search = True
                                 break
 
                             safe_line = redact_sensitive_text(raw_line.rstrip("\r\n"))
-                            truncated = len(safe_line) > self.MAX_MATCH_LINE_LENGTH
-                            if truncated:
-                                safe_line = safe_line[: self.MAX_MATCH_LINE_LENGTH]
-
                             matches.append(
                                 {
                                     "file_path": relative_file.as_posix(),
                                     "line_number": line_number,
                                     "line": safe_line,
-                                    "line_truncated": truncated,
+                                    "line_truncated": False,
                                 }
                             )
-
                 except (UnicodeDecodeError, OSError):
-                    # Binary or unreadable files are not suitable text-search inputs.
+                    # Binary or unreadable files are unsuitable search inputs.
                     continue
 
-                if limit_reached:
+                if stop_search:
                     break
 
-            if limit_reached:
+            if stop_search:
                 break
 
+        next_offset = offset + len(matches) if has_more else None
         return {
-            # Avoid echoing a query that itself looks like a common credential.
             "query": redact_sensitive_text(query),
+            "relative_path": selected_relative.as_posix() or ".",
+            "offset": offset,
+            "page_size": page_size,
             "matches": matches,
-            "total_matches": len(matches),
-            "limit_reached": limit_reached,
+            "returned_matches": len(matches),
+            "files_scanned": files_scanned,
+            "has_more": has_more,
+            "next_offset": next_offset,
         }

@@ -89,8 +89,7 @@ state.add_message(
 # 6. Run agent
 orchestrator = AgentOrchestrator(
     provider=provider,
-    executor=executor,
-    max_iterations=5,
+    executor=executor
 )
 
 result = orchestrator.run(state)

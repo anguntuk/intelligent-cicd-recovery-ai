@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -137,6 +136,8 @@ def _extract_tool_results(state: AgentState) -> list[dict[str, Any]]:
                 "tool_name": payload.get("tool_name", message.name),
                 "status": payload.get("status", "unknown"),
                 "error": payload.get("error"),
+                "cache_reused": payload.get("cache_reused", False),
+                "cached_from_tool_call_id": payload.get("cached_from_tool_call_id"),
             })
     return results
 
@@ -184,7 +185,6 @@ def main() -> int:
     orchestrator = AgentOrchestrator(
         provider=provider,
         executor=executor,
-        max_iterations=20,
     )
 
     system_prompt = """You are a read-only CI/CD repository investigation agent.
@@ -212,19 +212,22 @@ FILE-DISCOVERY RULES (MANDATORY BEFORE inspect_file)
    response as evidence that the file is absent from the observed checkout, subject to the listing's
    completeness. Then use search_repository to find references, producers, generators, templates,
    copy steps, and consumers of that path. Inspect those existing files instead.
-6. If a directory listing reports truncation, a result limit, or incomplete results, do not conclude
-   that the file is absent. Narrow the listing to the exact parent directory or use search_repository.
+6. Repository listings and searches are paginated, not capped at a fixed total number of results.
+   For list_repository_files and search_repository, continue with the returned next_offset while
+   has_more is true when the additional results are relevant. page_size controls only one response;
+   it is not a total investigation limit. Do not conclude that a file is absent from a partial page.
 7. If inspect_file reports "not a file", "does not exist", or an equivalent path-validation error,
    classify it as a candidate-path/discovery error, not as an inspect_file infrastructure outage.
    Do not retry the identical arguments. Correct the path only when new repository evidence supports
    the correction; otherwise continue using search_repository and other existing evidence.
 8. If inspect_file reports a genuine I/O, permission, or decoding error for a path that was confirmed
    to exist, record the exact sanitized error and distinguish it from an absent-file response.
-9. When a file is too large for one response, use the tool's pagination fields (such as
-   start_line / next_start_line / has_more) to read subsequent sections. Do not treat pagination
-   as a missing-file failure and do not request the same page repeatedly.
-10. Do not repeatedly list the whole repository to validate one path. List the smallest relevant
-    parent directory and preserve the returned evidence in your reasoning.
+9. When a file is too large for one response, use inspect_file pagination fields such as
+   start_line / next_start_line / has_more to read subsequent sections. Do not request the same page
+   repeatedly. search_repository streams text files and does not omit them because of file size.
+10. Successful identical read-only tool calls may be served from the investigation's result cache.
+    If a result includes cache_reused=true, do not repeat that exact request; use the returned evidence
+    or make a materially different request. The cache exists only for this investigation.
 
 INVESTIGATION QUALITY
 - Follow the evidence chain from the failed step to the code/configuration that reads, creates,
@@ -271,6 +274,14 @@ are advisory only; no remediation or repository write action is authorized. """
         "model": model,
         "agent_status": status,
         "iterations": state.iteration,
+        "tool_calls_requested": state.tool_calls_requested,
+        "tool_executions": state.tool_executions,
+        "tool_cache_hits": state.tool_cache_hits,
+        "tool_failures": state.tool_failures,
+        "tool_rejections": state.tool_rejections,
+        "no_progress_events": state.no_progress_events,
+        "finalization_reason": state.finalization_reason,
+        "stop_reason": state.stop_reason,
         "tools_executed": tool_results,
         "final_answer": final_answer,
         "remediation_performed": False,
@@ -287,7 +298,10 @@ are advisory only; no remediation or repository write action is authorized. """
     )
 
     tool_lines = [
-        f"- `{item.get('tool_name', 'unknown')}`: {item.get('status', 'unknown')}"
+        (
+            f"- `{item.get('tool_name', 'unknown')}`: {item.get('status', 'unknown')}"
+            + (" (cached result reused)" if item.get("cache_reused") else "")
+        )
         for item in tool_results
     ] or ["- No tools were executed."]
     markdown = "\n".join([
@@ -300,8 +314,16 @@ are advisory only; no remediation or repository write action is authorized. """
         f"- Provider/model: `{investigation['provider']}` / `{model}`",
         f"- Agent status: `{status}`",
         f"- LLM interactions: `{state.iteration}`",
+        f"- Tool calls requested: `{state.tool_calls_requested}`",
+        f"- Actual tool executions: `{state.tool_executions}`",
+        f"- Cached result reuses: `{state.tool_cache_hits}`",
+        f"- Tool failures: `{state.tool_failures}`",
+        f"- Tool rejections: `{state.tool_rejections}`",
+        f"- No-progress events: `{state.no_progress_events}`",
+        f"- Finalization reason: `{state.finalization_reason or 'not applicable'}`",
+        f"- Stop reason: `{state.stop_reason or 'not applicable'}`",
         "",
-        "## Tools executed",
+        "## Tool calls",
         "",
         *tool_lines,
         "",
@@ -318,7 +340,8 @@ are advisory only; no remediation or repository write action is authorized. """
 
     print(f"Agent status: {status}")
     print(f"LLM interactions: {state.iteration}")
-    print(f"Tools executed: {len(tool_results)}")
+    print(f"Actual tool executions: {state.tool_executions}")
+    print(f"Cached result reuses: {state.tool_cache_hits}")
     print(f"Investigation report: {markdown_path}")
     print(markdown)
 

@@ -248,40 +248,40 @@ def test_rejects_selected_directory_symlink_that_resolves_outside_repository(
         tool.execute({"relative_path": "external-directory"})
 
 
-def test_enforces_maximum_combined_result_count(
+def test_listing_paginates_without_a_total_result_cap(
     tmp_path: Path,
     tool: ListRepositoryFilesTool,
 ) -> None:
     many_dir = tool._repo_root / "many"
     many_dir.mkdir()
-
     for index in range(25):
         (many_dir / f"file-{index:02d}.txt").write_text("data", encoding="utf-8")
 
-    tool.MAX_RESULTS = 10
-    result = tool.execute({})
+    collected = []
+    offset = 0
+    while True:
+        page = tool.execute({"offset": offset, "page_size": 7})
+        collected.extend(page["entries"])
+        if not page["has_more"]:
+            assert page["next_offset"] is None
+            break
+        assert page["next_offset"] == offset + page["returned_results"]
+        offset = page["next_offset"]
 
-    assert result["total_results"] == 10
-    assert len(result["file_paths"]) + len(result["directory_paths"]) == 10
-    assert result["limit_reached"] is True
+    paths = [entry["path"] for entry in collected]
+    assert len(paths) == len(set(paths))
+    assert "many" in paths
+    assert all(f"many/file-{index:02d}.txt" in paths for index in range(25))
 
 
-def test_limit_reached_is_false_when_all_results_fit(
-    tmp_path: Path,
+def test_listing_rejects_invalid_pagination_arguments(
+    tool: ListRepositoryFilesTool,
 ) -> None:
-    repository = tmp_path / "small-repository"
-    repository.mkdir()
-    (repository / "only-file.txt").write_text("small", encoding="utf-8")
+    with pytest.raises(ValueError, match="offset"):
+        tool.execute({"offset": -1})
+    with pytest.raises(ValueError, match="page_size"):
+        tool.execute({"page_size": 0})
 
-    small_tool = ListRepositoryFilesTool(repo_root=str(repository))
-    small_tool.MAX_RESULTS = 1
-
-    result = small_tool.execute({})
-
-    assert result["total_results"] == 1
-    assert result["file_paths"] == ["only-file.txt"]
-    assert result["directory_paths"] == []
-    assert result["limit_reached"] is False
 
 
 def test_returns_deterministic_sorted_entries(

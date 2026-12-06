@@ -42,8 +42,8 @@ def test_finds_matching_line_and_returns_relative_path(
     result = tool.execute({"query": "runtime-config.json"})
 
     assert result["query"] == "runtime-config.json"
-    assert result["total_matches"] == 1
-    assert result["limit_reached"] is False
+    assert result["returned_matches"] == 1
+    assert result["has_more"] is False
     assert result["matches"] == [
         {
             "file_path": "frontend/scripts/build.js",
@@ -61,7 +61,7 @@ def test_search_is_case_insensitive(
 
     result = tool.execute({"query": "runtime-config.json"})
 
-    assert result["total_matches"] == 1
+    assert result["returned_matches"] == 1
     assert result["matches"][0]["line_number"] == 1
 
 
@@ -78,7 +78,7 @@ def test_returns_all_matching_lines_from_same_file(
     result = tool.execute({"query": "runtime-config.json"})
 
     assert [item["line_number"] for item in result["matches"]] == [1, 3]
-    assert result["total_matches"] == 2
+    assert result["returned_matches"] == 2
 
 
 def test_searches_multiple_files(
@@ -93,7 +93,7 @@ def test_searches_multiple_files(
         "frontend/src/a.js",
         "frontend/src/b.js",
     }
-    assert result["total_matches"] == 2
+    assert result["returned_matches"] == 2
 
 
 def test_relative_path_limits_search_scope(
@@ -106,7 +106,7 @@ def test_relative_path_limits_search_scope(
         {"query": "target", "relative_path": "frontend"}
     )
 
-    assert result["total_matches"] == 1
+    assert result["returned_matches"] == 1
     assert result["matches"][0]["file_path"] == "frontend/src/inside.js"
 
 
@@ -117,7 +117,7 @@ def test_empty_relative_path_searches_repository_root(
 
     result = tool.execute({"query": "root search target"})
 
-    assert result["total_matches"] == 1
+    assert result["returned_matches"] == 1
     assert result["matches"][0]["file_path"] == "tests/sample.py"
 
 
@@ -141,12 +141,11 @@ def test_no_matches_returns_empty_result(
 
     result = tool.execute({"query": "not-present"})
 
-    assert result == {
-        "query": "not-present",
-        "matches": [],
-        "total_matches": 0,
-        "limit_reached": False,
-    }
+    assert result["query"] == "not-present"
+    assert result["matches"] == []
+    assert result["returned_matches"] == 0
+    assert result["has_more"] is False
+    assert result["next_offset"] is None
 
 
 def test_rejects_non_dictionary_arguments(tool: SearchRepositoryTool) -> None:
@@ -233,24 +232,25 @@ def test_skips_sensitive_filenames(
 
     result = tool.execute({"query": "sensitive-search-token"})
 
-    assert result["total_matches"] == 1
+    assert result["returned_matches"] == 1
     assert result["matches"][0]["file_path"] == "safe.txt"
 
 
-def test_skips_large_files(
+def test_searches_files_larger_than_the_previous_file_size_cutoff(
     repo_root: Path, tool: SearchRepositoryTool
 ) -> None:
     large_file = repo_root / "large.txt"
     large_file.write_text(
-        "needle\n" * (tool.MAX_FILE_SIZE_BYTES // 4),
+        ("ordinary content\n" * 18000) + "needle near the end\n",
         encoding="utf-8",
     )
-    _write(repo_root / "small.txt", "needle\n")
 
     result = tool.execute({"query": "needle"})
 
-    assert all(item["file_path"] != "large.txt" for item in result["matches"])
-    assert any(item["file_path"] == "small.txt" for item in result["matches"])
+    assert result["returned_matches"] == 1
+    assert result["matches"][0]["file_path"] == "large.txt"
+    assert result["matches"][0]["line_number"] == 18001
+
 
 
 def test_skips_invalid_utf8_files(
@@ -261,7 +261,7 @@ def test_skips_invalid_utf8_files(
 
     result = tool.execute({"query": "needle"})
 
-    assert result["total_matches"] == 1
+    assert result["returned_matches"] == 1
     assert result["matches"][0]["file_path"] == "valid.txt"
 
 
@@ -279,7 +279,7 @@ def test_skips_symlink_to_file_outside_repository(
 
     result = tool.execute({"query": "external-needle"})
 
-    assert result["total_matches"] == 0
+    assert result["returned_matches"] == 0
 
 
 def test_does_not_traverse_symlinked_directory(
@@ -296,47 +296,52 @@ def test_does_not_traverse_symlinked_directory(
 
     result = tool.execute({"query": "external-directory-needle"})
 
-    assert result["total_matches"] == 0
+    assert result["returned_matches"] == 0
 
 
-def test_enforces_result_limit_and_marks_truncation(
+def test_search_paginates_all_matches_without_a_total_match_cap(
     repo_root: Path, tool: SearchRepositoryTool
 ) -> None:
-    tool.MAX_RESULTS = 3
     _write(
         repo_root / "many.txt",
         "needle one\nneedle two\nneedle three\nneedle four\nneedle five\n",
     )
 
-    result = tool.execute({"query": "needle"})
+    collected = []
+    offset = 0
+    while True:
+        page = tool.execute({"query": "needle", "offset": offset, "page_size": 2})
+        collected.extend(page["matches"])
+        if not page["has_more"]:
+            assert page["next_offset"] is None
+            break
+        assert page["next_offset"] == offset + page["returned_matches"]
+        offset = page["next_offset"]
 
-    assert result["total_matches"] == 3
-    assert len(result["matches"]) == 3
-    assert result["limit_reached"] is True
+    assert len(collected) == 5
+    assert [item["line_number"] for item in collected] == [1, 2, 3, 4, 5]
 
 
-def test_exact_result_limit_without_more_matches_is_not_truncated(
+def test_search_returns_full_matching_line_without_silent_truncation(
     repo_root: Path, tool: SearchRepositoryTool
 ) -> None:
-    tool.MAX_RESULTS = 2
-    _write(repo_root / "exact.txt", "needle one\nneedle two\n")
+    long_line = "needle " + ("x" * 5000)
+    _write(repo_root / "long.txt", long_line + "\n")
 
     result = tool.execute({"query": "needle"})
 
-    assert result["total_matches"] == 2
-    assert result["limit_reached"] is False
+    assert result["matches"][0]["line"] == long_line
+    assert result["matches"][0]["line_truncated"] is False
 
 
-def test_truncates_very_long_matching_lines(
-    repo_root: Path, tool: SearchRepositoryTool
+def test_search_rejects_invalid_pagination_arguments(
+    tool: SearchRepositoryTool,
 ) -> None:
-    tool.MAX_MATCH_LINE_LENGTH = 20
-    _write(repo_root / "long.txt", "needle " + ("x" * 100) + "\n")
+    with pytest.raises(ValueError, match="offset"):
+        tool.execute({"query": "needle", "offset": -1})
+    with pytest.raises(ValueError, match="page_size"):
+        tool.execute({"query": "needle", "page_size": 0})
 
-    result = tool.execute({"query": "needle"})
-
-    assert result["matches"][0]["line_truncated"] is True
-    assert len(result["matches"][0]["line"]) == 20
 
 
 def test_results_are_returned_in_deterministic_file_order(

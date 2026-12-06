@@ -12,7 +12,7 @@ from agent_framework.core.models import (
     ToolExecutionStatus,
 )
 
-from agent_framework.safety.policy import SafetyPolicy
+from agent_framework.safety.policy import SafetyPolicy, ToolAccessLevel
 from agent_framework.safety.repository_access import redact_sensitive_text
 from agent_framework.tools.audit import (
     AuditStatus,
@@ -67,6 +67,21 @@ class ToolExecutor:
 
     def get_definitions(self) -> list[ToolDefinition]:
         return self.registry.get_definitions()
+
+    def is_cacheable(self, tool_name: str) -> bool:
+        """Return whether a tool explicitly permits per-investigation caching.
+
+        Only deterministic, read-only tools should opt in. Unknown tools and
+        tools with execution/write access are never cacheable.
+        """
+        try:
+            tool = self.registry.get_tool(tool_name)
+        except KeyError:
+            return False
+        return (
+            tool.access_level == ToolAccessLevel.READ_ONLY
+            and bool(getattr(tool, "cacheable", False))
+        )
 
     def _record_event(
         self,

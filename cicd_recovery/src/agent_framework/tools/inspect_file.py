@@ -71,6 +71,7 @@ class InspectFileTool(BaseTool):
             ),
             parameters_schema=INSPECT_FILE_SCHEMA,
             access_level=ToolAccessLevel.READ_ONLY,
+            cacheable=True,
         )
 
     def execute(self, arguments: dict[str, Any]) -> dict[str, Any]:
