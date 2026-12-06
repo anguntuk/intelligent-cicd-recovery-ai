@@ -221,8 +221,9 @@ FILE-DISCOVERY RULES (MANDATORY BEFORE inspect_file)
    frontend/src/runtime-config.json, list frontend/src) and check for the exact filename.
 3. Do not infer that a file exists just because a build log, stack trace, script, test, or documentation
    mentions it. A reference to a file is not proof that the file is present in the checkout.
-4. If the exact file is listed, call inspect_file with that exact path. Do not change the case,
-   extension, directory, or basename speculatively.
+4. If the exact file is listed, call inspect_file with that exact path. Use the JSON argument
+   key `file_path`; the tool also accepts `path` as a compatibility alias. Do not change the
+   case, extension, directory, or basename speculatively.
 5. If the file is not listed, do not call inspect_file for that same missing path again. Treat the
    response as evidence that the file is absent from the observed checkout, subject to the listing's
    completeness. Then use search_repository to find references, producers, generators, templates,

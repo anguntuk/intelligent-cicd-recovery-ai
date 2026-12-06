@@ -20,9 +20,17 @@ INSPECT_FILE_SCHEMA = {
         "file_path": {
             "type": "string",
             "description": (
-                "Path to a file inside the repository. Prefer repository-relative paths "
-                "returned by list_repository_files; absolute paths are accepted only "
-                "when they resolve inside the configured repository root."
+                "Preferred argument: path to a file inside the repository. Use the exact "
+                "repository-relative path returned by list_repository_files. Absolute paths "
+                "are accepted only when they resolve inside the configured repository root."
+            ),
+        },
+        "path": {
+            "type": "string",
+            "description": (
+                "Compatibility alias for file_path. Supply either file_path or path, not "
+                "both. This alias is accepted because repository listing results commonly "
+                "refer to file locations using the key path."
             ),
         },
         "start_line": {
@@ -39,7 +47,10 @@ INSPECT_FILE_SCHEMA = {
             ),
         },
     },
-    "required": ["file_path"],
+    # Groq-compatible tool-call validation cannot reliably express the union
+    # requirement (file_path OR path) across all OpenAI-compatible model tiers.
+    # Enforce that requirement in execute(), while accepting either key at the API.
+    "required": [],
     "additionalProperties": False,
 }
 
@@ -62,9 +73,10 @@ class InspectFileTool(BaseTool):
         super().__init__(
             name="inspect_file",
             description=(
-                "Read a page of a repository text file. Prefer paths returned by "
-                "list_repository_files; absolute paths are accepted only when they "
-                "resolve inside the repository root. Large files are read incrementally "
+                "Read a page of a repository text file. Pass the file_path argument; "
+                "the path argument is also accepted as a compatibility alias. Use the "
+                "exact path returned by list_repository_files. Absolute paths are accepted "
+                "only when they resolve inside the repository root. Large files are read incrementally "
                 "using start_line and max_lines. Sensitive paths are blocked and common secrets "
                 "in returned "
                 "text are redacted."
@@ -81,8 +93,21 @@ class InspectFileTool(BaseTool):
             raise TypeError("Arguments must be a dictionary")
 
         file_path_value = arguments.get("file_path")
+        path_alias_value = arguments.get("path")
+
+        if file_path_value is not None and path_alias_value is not None:
+            if file_path_value != path_alias_value:
+                raise ValueError(
+                    "Supply only one of file_path or path; conflicting values were provided"
+                )
+
+        if file_path_value is None:
+            file_path_value = path_alias_value
+
         if not isinstance(file_path_value, str) or not file_path_value.strip():
-            raise ValueError("A valid repository file_path string is required")
+            raise ValueError(
+                "A valid repository file_path string is required; the path alias is also accepted"
+            )
 
         start_line = arguments.get("start_line", 1)
         if type(start_line) is not int or start_line < 1:
