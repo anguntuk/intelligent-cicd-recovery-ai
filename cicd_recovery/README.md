@@ -943,7 +943,7 @@ The remediation job currently installs frontend dependencies with `npm ci --igno
 
 ---
 
-## Operator checklist
+## Operator checklist 
 
 Use this sequence when validating a change to this project:
 
