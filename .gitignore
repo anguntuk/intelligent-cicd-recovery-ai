@@ -8,6 +8,7 @@ reports/*.json
 !reports/.gitkeep
 frontend/node_modules/
 frontend/dist/
-cicd_recovery/reports/
+cicd_recovery/reports/*
+!cicd_recovery/reports/.gitkeep
 **/.DS_Store
-*.egg-info/.
+cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/

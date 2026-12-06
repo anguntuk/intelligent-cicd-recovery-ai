@@ -1,4 +1,4 @@
-from cicd_recovery.redaction import redact_text
+from cicd_recovery.evidence.redaction import redact_text
 
 
 def test_redacts_common_tokens_and_credentials() -> None:

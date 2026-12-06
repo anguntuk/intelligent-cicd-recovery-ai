@@ -1,6 +1,6 @@
 import httpx
 
-from cicd_recovery.github_api import GitHubActionsClient
+from cicd_recovery.integrations.github.github_api import GitHubActionsClient
 
 
 def test_repository_parser() -> None:

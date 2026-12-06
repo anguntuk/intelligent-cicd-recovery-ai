@@ -4,8 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from cicd_recovery.policy import evaluate_remediation_policy
-from cicd_recovery.redaction import redact_text
+from cicd_recovery.governance.policy import evaluate_remediation_policy
+from cicd_recovery.evidence.redaction import redact_text
 from cicd_recovery.rules import Rule, RuleMatch, match_rules
 
 UNKNOWN_RECOMMENDATION = (

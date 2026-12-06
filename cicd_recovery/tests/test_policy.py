@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from cicd_recovery.policy import evaluate_remediation_policy
+from cicd_recovery.governance.policy import evaluate_remediation_policy
 from cicd_recovery.rules import RemediationSpec, load_rules
 
 ROOT = Path(__file__).resolve().parents[1]

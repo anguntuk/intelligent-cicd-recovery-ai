@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from cicd_recovery.analyzer import analyze_job, build_report
-from cicd_recovery.github_api import GitHubActionsClient, GitHubApiError
+from cicd_recovery.integrations.github.github_api import GitHubActionsClient, GitHubApiError
 from cicd_recovery.rules import load_rules
 
 
