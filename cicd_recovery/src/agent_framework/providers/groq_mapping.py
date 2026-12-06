@@ -147,6 +147,11 @@ def response_from_groq(
     if content is not None and not isinstance(content, str):
         raise ValueError("Assistant content must be a string or None")
 
+    reasoning = raw_message.get("reasoning")
+    if reasoning is not None and not isinstance(reasoning, str):
+        raise ValueError("Assistant reasoning must be a string or None")
+    reasoning_characters = len(reasoning or "")
+
     # 3. Extract and normalize tool calls
     raw_tool_calls = raw_message.get("tool_calls") or []
 
@@ -200,9 +205,8 @@ def response_from_groq(
     )
 
     # 5. Normalize finish reason
-    finish_reason = normalize_finish_reason(
-        choice.get("finish_reason")
-    )
+    raw_finish_reason = choice.get("finish_reason")
+    finish_reason = normalize_finish_reason(raw_finish_reason)
 
     # 6. Normalize token usage
     raw_usage = payload.get("usage") or {}
@@ -221,4 +225,8 @@ def response_from_groq(
         message=assistant_message,
         finish_reason=finish_reason,
         usage=usage,
+        reasoning_characters=reasoning_characters,
+        raw_finish_reason=(
+            raw_finish_reason if isinstance(raw_finish_reason, str) else None
+        ),
     )

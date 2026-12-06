@@ -67,17 +67,46 @@ class ConversationContextManager:
                 "file_path", "directory", "query", "start_line", "end_line",
                 "has_more", "next_start_line", "next_offset", "total_matches",
                 "total_files", "count", "evidence_ref", "truncated",
+                "evidence_id", "field_path", "total_lines",
             ):
                 if key in output:
                     key_values.append(f"{key}={output[key]!r}")
             if key_values:
                 pieces.append("; ".join(key_values))
+
+            # get_evidence results contain the actual code/log excerpt the model
+            # requested. Preserve a useful excerpt when compacting the transcript;
+            # otherwise the finalization request would retain only its line numbers.
+            retrieved_content = output.get("content")
+            if isinstance(retrieved_content, str) and retrieved_content:
+                content_limit = max(500, 2600 // max(1, strength))
+                pieces.append(
+                    "retrieved_evidence="
+                    + retrieved_content[:content_limit]
+                    + (" [excerpt shortened; original remains in evidence store]"
+                       if len(retrieved_content) > content_limit else "")
+                )
+
+            records = output.get("records")
+            if isinstance(records, list) and records:
+                record_limit = max(3, 10 // max(1, strength))
+                summaries = []
+                for record in records[:record_limit]:
+                    if isinstance(record, dict):
+                        summaries.append(
+                            f"{record.get('evidence_id', '?')} "
+                            f"[{record.get('source', 'unknown')}] "
+                            f"{record.get('summary', '')}"
+                        )
+                if summaries:
+                    pieces.append("evidence_records=" + " | ".join(summaries))
+
             preview = output.get("preview")
             if preview:
                 pieces.append("preview=" + str(preview))
         elif output is not None:
             pieces.append("output=" + str(output))
-        limit = max(120, 900 // max(1, strength))
+        limit = max(600, 2800 // max(1, strength))
         return " | ".join(pieces)[:limit]
 
     @staticmethod

@@ -45,6 +45,9 @@ class AgentResponse:
     message: AgentMessage
     finish_reason: FinishReason = FinishReason.UNKNOWN
     usage: TokenUsage = field(default_factory=TokenUsage)
+    # Diagnostic metadata only; do not retain or expose model reasoning text.
+    reasoning_characters: int = 0
+    raw_finish_reason: str | None = None
 
 
 class ToolExecutionStatus(str, Enum):

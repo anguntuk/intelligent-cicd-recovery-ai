@@ -144,7 +144,7 @@ print("Final answer:", response.message.content)
 print("Token usage:", response.usage)
 
 
-def test_groq_provider_adapts_per_response_budget_to_explicit_tpm_error():
+def test_groq_provider_parses_tpm_request_size_error_without_mutating_completion_budget():
     provider = GroqProvider(
         model="openai/gpt-oss-120b",
         client=fake_client,
@@ -155,39 +155,43 @@ def test_groq_provider_adapts_per_response_budget_to_explicit_tpm_error():
         "Limit 8,000, Requested 8,657"
     )
 
-    adjustment = provider.adapt_completion_budget_for_error(error)
+    parsed = provider.parse_tpm_limit_error(error)
 
-    assert adjustment is not None
-    assert adjustment["limit"] == 8000
-    assert adjustment["requested"] == 8657
-    assert adjustment["previous_completion_tokens"] == 4096
-    assert adjustment["new_completion_tokens"] < 4096
-    assert provider.max_completion_tokens == adjustment["new_completion_tokens"]
+    assert parsed == (8000, 8657)
+    assert provider.max_completion_tokens == 4096
+    assert provider.restore_completion_budget() == 4096
 
 
-def test_groq_provider_does_not_adapt_for_non_tpm_errors():
+def test_groq_provider_does_not_parse_non_tpm_or_http_429_errors():
     provider = GroqProvider(
         model="openai/gpt-oss-120b",
         client=fake_client,
         max_completion_tokens=4096,
     )
 
-    assert provider.adapt_completion_budget_for_error(
+    assert provider.parse_tpm_limit_error(
         RuntimeError("413 Request Entity Too Large: request body too large")
     ) is None
-    assert provider.max_completion_tokens == 4096
 
-
-def test_groq_provider_does_not_treat_http_429_as_tpm_payload_budget_error():
     class RateLimitError(RuntimeError):
         status_code = 429
 
-    provider = GroqProvider(
-        model="openai/gpt-oss-120b",
-        client=fake_client,
-        max_completion_tokens=4096,
-    )
-    assert provider.adapt_completion_budget_for_error(
+    assert provider.parse_tpm_limit_error(
         RateLimitError("tokens per minute rate limit; Limit 8000, Requested 8657")
     ) is None
     assert provider.max_completion_tokens == 4096
+
+
+def test_gpt_oss_provider_uses_hidden_reasoning_format_and_medium_effort():
+    client = FakeGroqClient(fake_response)
+    provider = GroqProvider(
+        model="openai/gpt-oss-120b",
+        client=client,
+        max_completion_tokens=4096,
+    )
+
+    provider.generate_response(messages=messages, tools=tools)
+    request = client.chat.completions.last_request
+
+    assert request["reasoning_format"] == "hidden"
+    assert request["reasoning_effort"] == "medium"

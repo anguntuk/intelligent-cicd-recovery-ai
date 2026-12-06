@@ -206,3 +206,57 @@ def test_evidence_store_keeps_immutable_snapshot_when_caller_mutates_original():
 
     page = store.get_page(evidence_id, field_path="output.contents")
     assert page["content"] == "complete original contents"
+
+
+def test_context_compaction_retains_retrieved_evidence_content():
+    store = EvidenceStore()
+    manager = ConversationContextManager(store)
+    messages = [
+        AgentMessage(role=MessageRole.SYSTEM, content="system instructions"),
+        AgentMessage(role=MessageRole.USER, content="Investigate missing runtime config."),
+        AgentMessage(
+            role=MessageRole.TOOL,
+            name="get_evidence",
+            tool_call_id="call-evidence",
+            content=json.dumps({
+                "tool_name": "get_evidence",
+                "status": "succeeded",
+                "output": {
+                    "evidence_id": "EV-000004",
+                    "field_path": "output.contents",
+                    "start_line": 1,
+                    "end_line": 3,
+                    "total_lines": 3,
+                    "content": "const configPath = path.join(sourceDir, 'runtime-config.json');\n"
+                              "fs.readFileSync(configPath, 'utf8');\n"
+                              "// generated config is expected before build\n",
+                },
+            }),
+        ),
+        AgentMessage(
+            role=MessageRole.TOOL,
+            name="list_evidence",
+            tool_call_id="call-index",
+            content=json.dumps({
+                "tool_name": "list_evidence",
+                "status": "succeeded",
+                "output": {
+                    "records": [
+                        {
+                            "evidence_id": "EV-000004",
+                            "source": "inspect_file",
+                            "summary": "frontend/scripts/build.js source code",
+                        }
+                    ],
+                },
+            }),
+        ),
+    ]
+
+    compacted = manager.compact_messages(messages, strength=2)
+    compacted_text = "\n".join(message.content or "" for message in compacted)
+
+    assert "runtime-config.json" in compacted_text
+    assert "fs.readFileSync" in compacted_text
+    assert "EV-000004" in compacted_text
+    assert "frontend/scripts/build.js" in compacted_text

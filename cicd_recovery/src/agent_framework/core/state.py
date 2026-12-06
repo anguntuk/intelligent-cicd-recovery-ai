@@ -35,6 +35,13 @@ class AgentState:
     context_compactions: int = 0
     context_compaction_strength: int = 0
     last_prompt_characters: int = 0
+    last_tool_schema_characters: int = 0
+    last_request_characters: int = 0
+    last_finish_reason: str | None = None
+    last_response_content_characters: int = 0
+    last_response_reasoning_characters: int = 0
+    empty_response_events: int = 0
+    empty_response_retries: int = 0
     last_provider_error_category: str | None = None
     tool_result_characters: int = 0
     evidence_records: int = 0

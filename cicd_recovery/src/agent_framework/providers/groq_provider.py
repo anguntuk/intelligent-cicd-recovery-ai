@@ -19,9 +19,7 @@ from agent_framework.providers.groq_mapping import (
 
 
 class GroqProvider(LLMProvider):
-    """Groq implementation with adaptive per-response token budgeting."""
-
-    MIN_ADAPTIVE_COMPLETION_TOKENS = 256
+    """Groq provider with explicit reasoning and completion settings."""
 
     def __init__(
         self,
@@ -57,7 +55,9 @@ class GroqProvider(LLMProvider):
             raise ValueError("max_completion_tokens must be a positive integer")
 
         self.model = model
+        self.initial_max_completion_tokens = configured_completion_tokens
         self.max_completion_tokens = configured_completion_tokens
+        self.reasoning_effort = "medium"
 
         # Allow a fake client during testing.
         # Otherwise, initialize the official Groq SDK.
@@ -81,11 +81,12 @@ class GroqProvider(LLMProvider):
             self.client = client
 
     @staticmethod
-    def _parse_tpm_limit_error(error: Exception) -> tuple[int, int] | None:
-        """Return (limit, requested) only for explicit Groq TPM errors."""
+    def parse_tpm_limit_error(error: Exception) -> tuple[int, int] | None:
+        """Return (limit, requested) for the explicit Groq token-budget error."""
         message = str(error)
         folded = message.casefold()
         status_code = getattr(error, "status_code", None)
+        # A real HTTP 429 is a time-window rate limit, not a prompt-size error.
         if status_code == 429 or "429 too many requests" in folded:
             return None
         if "tokens per minute" not in folded and "tpm" not in folded:
@@ -104,38 +105,10 @@ class GroqProvider(LLMProvider):
         except ValueError:
             return None
 
-    def adapt_completion_budget_for_error(self, error: Exception) -> dict[str, int] | None:
-        """Reduce only this response's token allowance after an explicit TPM rejection.
-
-        This is not an investigation/tool-call limit. Longer answers continue in
-        subsequent responses, and context compaction remains available when the
-        prompt itself is still too large.
-        """
-        parsed = self._parse_tpm_limit_error(error)
-        if parsed is None:
-            return None
-
-        limit, requested = parsed
-        current = self.max_completion_tokens
-        if requested <= limit or current <= self.MIN_ADAPTIVE_COMPLETION_TOKENS:
-            return None
-
-        overage = requested - limit
-        headroom = max(128, current // 20)
-        revised = max(
-            self.MIN_ADAPTIVE_COMPLETION_TOKENS,
-            current - overage - headroom,
-        )
-        if revised >= current:
-            return None
-
-        self.max_completion_tokens = revised
-        return {
-            "limit": limit,
-            "requested": requested,
-            "previous_completion_tokens": current,
-            "new_completion_tokens": revised,
-        }
+    def restore_completion_budget(self) -> int:
+        """Restore the configured per-response completion allowance."""
+        self.max_completion_tokens = self.initial_max_completion_tokens
+        return self.max_completion_tokens
 
     def generate_response(
         self,
@@ -158,6 +131,12 @@ class GroqProvider(LLMProvider):
             # orchestrator can continue a longer final answer across responses.
             "max_completion_tokens": self.max_completion_tokens,
         }
+
+        # GPT-OSS supports explicit reasoning controls. Hidden format returns
+        # the final answer without placing internal reasoning in message text.
+        if self.model.startswith("openai/gpt-oss-"):
+            request["reasoning_format"] = "hidden"
+            request["reasoning_effort"] = self.reasoning_effort
 
         # 3. Add available tools when supplied
         if tools:

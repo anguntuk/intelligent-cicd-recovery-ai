@@ -158,3 +158,25 @@ except ValueError:
 
 
 print("All Groq response mapping tests passed!")
+
+
+def test_response_mapping_records_reasoning_length_without_storing_reasoning_text():
+    payload = {
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Final response.",
+                "reasoning": "private reasoning text",
+                "tool_calls": None,
+            },
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+    response = response_from_groq(payload)
+
+    assert response.message.content == "Final response."
+    assert response.reasoning_characters == len("private reasoning text")
+    assert response.raw_finish_reason == "stop"
+    assert not hasattr(response, "reasoning")

@@ -4,7 +4,7 @@ from cicd_recovery.analyzer import analyze_job, build_report
 from cicd_recovery.rules import load_rules
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = PACKAGE_ROOT / "fixtures" / "logs"
 
 
 def test_analyzer_returns_rule_based_diagnosis_and_failed_step() -> None:
@@ -44,7 +44,7 @@ def test_report_records_selected_attempt_and_latest_attempt() -> None:
 
 def test_unknown_failure_routes_to_manual_triage_without_approval() -> None:
     rules = load_rules(PACKAGE_ROOT / "config" / "rules.yaml")
-    fixture = WORKSPACE_ROOT / "fixtures" / "logs" / "unknown_failure.log"
+    fixture = FIXTURES / "unknown_failure.log"
     job = {
         "id": 456,
         "name": "Node.js frontend CI",
@@ -87,7 +87,7 @@ def test_unknown_failure_routes_to_manual_triage_without_approval() -> None:
 
 def test_report_marks_unknown_failures_as_non_approval_triage() -> None:
     rules = load_rules(PACKAGE_ROOT / "config" / "rules.yaml")
-    fixture = WORKSPACE_ROOT / "fixtures" / "logs" / "unknown_failure.log"
+    fixture = FIXTURES / "unknown_failure.log"
     analysis = analyze_job(
         job={"id": 789, "name": "Unknown job", "conclusion": "failure", "steps": []},
         raw_log=fixture.read_text(encoding="utf-8"),

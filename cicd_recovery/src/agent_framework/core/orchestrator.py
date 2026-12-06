@@ -141,17 +141,37 @@ class AgentOrchestrator:
             )
         return list(state.messages)
 
+    @staticmethod
+    def _tool_schema_characters(tools) -> int:
+        if not tools:
+            return 0
+        schemas = [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+            }
+            for tool in tools
+        ]
+        return len(json.dumps(schemas, ensure_ascii=False, default=str))
+
+    def _request_characters(self, messages, tools) -> int:
+        return (
+            self.context_manager.estimate_message_chars(messages)
+            + self._tool_schema_characters(tools)
+        )
+
     def _generate_with_adaptive_context(
         self,
         state: AgentState,
         tools,
         continuation_text: str | None = None,
     ):
-        """Retry only when Groq explicitly rejects request size/TPM.
+        """Retry oversized requests by compacting context, not shrinking the answer.
 
-        Every retry must produce a smaller provider-facing conversation. There
-        is no fixed retry count; compaction ends when no further useful
-        reduction can be made.
+        A provider request-size rejection is handled by reducing the prompt
+        history first. The configured completion allowance is preserved so the
+        model has enough room to reason and produce a diagnosis.
         """
         while True:
             if continuation_text is not None:
@@ -162,9 +182,14 @@ class AgentOrchestrator:
                 )
             else:
                 messages = self._provider_messages(state)
+
             state.provider_request_attempts += 1
             state.last_prompt_characters = (
                 self.context_manager.estimate_message_chars(messages)
+            )
+            state.last_tool_schema_characters = self._tool_schema_characters(tools)
+            state.last_request_characters = (
+                state.last_prompt_characters + state.last_tool_schema_characters
             )
             configured_completion_budget = getattr(
                 self.provider, "max_completion_tokens", None
@@ -173,6 +198,7 @@ class AgentOrchestrator:
                 state.max_completion_tokens_per_response = int(
                     configured_completion_budget
                 )
+
             try:
                 response = self.provider.generate_response(
                     messages=messages,
@@ -184,6 +210,16 @@ class AgentOrchestrator:
                     state.input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
                     state.output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
                     state.total_tokens += int(getattr(usage, "total_tokens", 0) or 0)
+                state.last_finish_reason = (
+                    getattr(response, "raw_finish_reason", None)
+                    or getattr(response.finish_reason, "value", str(response.finish_reason))
+                )
+                state.last_response_content_characters = len(
+                    response.message.content or ""
+                )
+                state.last_response_reasoning_characters = int(
+                    getattr(response, "reasoning_characters", 0) or 0
+                )
                 return response
             except Exception as exc:
                 if not self.context_manager.is_context_size_error(exc):
@@ -193,33 +229,30 @@ class AgentOrchestrator:
                 state.provider_size_errors += 1
                 state.last_provider_error_category = "request_size_or_tpm"
 
-                # A Groq TPM error may be caused partly by the reserved
-                # completion allowance. Reduce that per-response allowance
-                # first; this does not limit the total investigation or final
-                # answer because length-limited answers are continued later.
-                budget_adjuster = getattr(
-                    self.provider, "adapt_completion_budget_for_error", None
-                )
-                adjustment = budget_adjuster(exc) if callable(budget_adjuster) else None
-                if adjustment:
-                    state.provider_completion_budget_adjustments += 1
-                    state.provider_tpm_limit = adjustment["limit"]
-                    state.last_requested_tokens = adjustment["requested"]
-                    state.max_completion_tokens_per_response = adjustment[
-                        "new_completion_tokens"
-                    ]
-                    state.last_provider_error_category = "tpm_budget_adjusted"
-                    continue
+                # Record provider-supplied numbers for diagnosis. Do not reduce
+                # max_completion_tokens here: the current failure run shows that
+                # repeated reductions reached 256 without fixing the prompt size.
+                tpm_parser = getattr(self.provider, "parse_tpm_limit_error", None)
+                parsed_tpm = tpm_parser(exc) if callable(tpm_parser) else None
+                if parsed_tpm:
+                    state.provider_tpm_limit, state.last_requested_tokens = parsed_tpm
 
-                old_size = self.context_manager.estimate_message_chars(messages)
-                next_strength = state.context_compaction_strength + 1
+                old_size = self._request_characters(messages, tools)
+                # A 413 that is only slightly above the TPM request budget still
+                # needs margin. Start at level 2 so the first retry removes both
+                # old activity and excess initial context, rather than doing a
+                # cosmetic level-1 compaction.
+                next_strength = max(2, state.context_compaction_strength + 1)
                 previous_candidate_size: int | None = None
-                compacted = None
+                best_candidate = None
+                best_strength = None
+                best_size = old_size
 
-                # Some compaction stages (for example, adding an evidence
-                # index) can be larger before a later stage shortens a large
-                # initial failure context. Continue until a smaller view is
-                # found or the compaction representation stops changing.
+                if parsed_tpm and parsed_tpm[1] > 0:
+                    target_fraction = max(0.70, min(0.88, (parsed_tpm[0] / parsed_tpm[1]) * 0.90))
+                else:
+                    target_fraction = 0.82
+
                 while True:
                     if continuation_text is not None:
                         candidate = self.context_manager.final_continuation_messages(
@@ -232,28 +265,39 @@ class AgentOrchestrator:
                             state.messages,
                             strength=next_strength,
                         )
-                    candidate_size = self.context_manager.estimate_message_chars(
-                        candidate
-                    )
-                    if candidate_size < old_size:
-                        compacted = candidate
+                    candidate_size = self._request_characters(candidate, tools)
+
+                    if candidate_size < best_size:
+                        best_candidate = candidate
+                        best_strength = next_strength
+                        best_size = candidate_size
+
+                    if candidate_size <= old_size * target_fraction:
                         break
                     if previous_candidate_size == candidate_size:
                         break
                     previous_candidate_size = candidate_size
                     next_strength += 1
 
-                if compacted is None:
+                if best_candidate is None:
                     raise RuntimeError(
-                        "Provider rejected the request for size/TPM, and the "
-                        "conversation could not be compacted further without "
-                        "discarding its evidence references. Original provider "
-                        f"error: {type(exc).__name__}: {exc}"
+                        "Groq rejected the request size, but the conversation "
+                        "could not be compacted further while preserving evidence "
+                        "references. Reduce redundant tool output or review the "
+                        "provider's request limit. Original error: "
+                        f"{type(exc).__name__}: {exc}"
                     ) from exc
 
-                state.context_compaction_strength = next_strength
+                state.context_compaction_strength = int(best_strength or next_strength)
                 state.context_compactions += 1
                 state.evidence_records = self.evidence_store.count
+                state.last_request_characters = best_size
+                state.last_prompt_characters = self.context_manager.estimate_message_chars(
+                    best_candidate
+                )
+                # Retry immediately with a materially smaller prompt. The next
+                # request is not counted as a new investigation turn.
+                continue
 
     def run(self, state: AgentState) -> AgentState:
         if state.status != AgentStatus.RUNNING:
@@ -403,6 +447,9 @@ class AgentOrchestrator:
                     state.finalization_reason = (
                         "Repeated identical tool requests produced no new evidence."
                     )
+                    if state.context_compaction_strength < 2:
+                        state.context_compaction_strength = 2
+                        state.context_compactions += 1
                     state.add_message(
                         AgentMessage(
                             role=MessageRole.USER,
@@ -455,6 +502,47 @@ class AgentOrchestrator:
                 else:
                     state.complete(content)
             else:
-                state.stop("LLM returned neither tool calls nor final content.")
+                state.empty_response_events += 1
+                if state.empty_response_retries == 0:
+                    state.empty_response_retries += 1
+                    finalization_requested = True
+                    state.finalization_reason = (
+                        "Provider returned an empty assistant message; retrying "
+                        "with a compact final-answer request."
+                    )
+                    restore_budget = getattr(
+                        self.provider, "restore_completion_budget", None
+                    )
+                    if callable(restore_budget):
+                        restored = restore_budget()
+                        state.max_completion_tokens_per_response = int(restored)
+
+                    previous_strength = state.context_compaction_strength
+                    state.context_compaction_strength = max(
+                        2, state.context_compaction_strength
+                    )
+                    if state.context_compaction_strength > previous_strength:
+                        state.context_compactions += 1
+
+                    state.add_message(
+                        AgentMessage(
+                            role=MessageRole.USER,
+                            content=(
+                                "Your previous response contained no visible final text "
+                                f"(finish_reason={state.last_finish_reason or 'unknown'}). "
+                                "Do not call tools. Produce the final CI/CD failure "
+                                "diagnosis now using the collected evidence. If evidence "
+                                "is incomplete, state the uncertainty explicitly and give "
+                                "the best-supported next investigation steps."
+                            ),
+                        )
+                    )
+                    continue
+
+                state.stop(
+                    "LLM returned no visible final content after a finalization retry "
+                    f"(finish_reason={state.last_finish_reason or 'unknown'}, "
+                    f"reasoning_characters={state.last_response_reasoning_characters})."
+                )
 
         return state

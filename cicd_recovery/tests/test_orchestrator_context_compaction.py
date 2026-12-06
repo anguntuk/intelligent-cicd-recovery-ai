@@ -141,40 +141,20 @@ def test_orchestrator_continues_final_answer_after_per_response_length():
     assert provider.calls[1][1] == []
 
 
-def test_orchestrator_adjusts_per_response_budget_before_compacting_context():
-    class AdaptiveTPMProvider:
+def test_orchestrator_compacts_prompt_before_changing_completion_budget():
+    class FailingThenCompactProvider:
         def __init__(self):
-            from agent_framework.providers.groq_provider import GroqProvider
-
             self.max_completion_tokens = 4096
             self.calls = 0
-            self._adapter = GroqProvider(
-                model="test-model",
-                client=object(),
-                max_completion_tokens=4096,
-            )
+            self.request_chars = []
 
-        def adapt_completion_budget_for_error(self, error):
-            adjustment = self._adapter.adapt_completion_budget_for_error(error)
-            if adjustment:
-                self.max_completion_tokens = adjustment["new_completion_tokens"]
-            return adjustment
+        @staticmethod
+        def parse_tpm_limit_error(error):
+            return (8000, 8657)
 
         def generate_response(self, messages, tools=None):
             self.calls += 1
-            if self.calls == 1:
-                return AgentResponse(
-                    message=AgentMessage(
-                        role=MessageRole.ASSISTANT,
-                        content="A concise diagnosis based on current evidence.",
-                    ),
-                    finish_reason=FinishReason.STOP,
-                )
-            raise AssertionError("The simple response should complete the run")
-
-    class FailingThenAdaptiveProvider(AdaptiveTPMProvider):
-        def generate_response(self, messages, tools=None):
-            self.calls += 1
+            self.request_chars.append(sum(len(message.content or "") for message in messages))
             if self.calls == 1:
                 raise RuntimeError(
                     "Request too large for model on tokens per minute (TPM): "
@@ -189,11 +169,30 @@ def test_orchestrator_adjusts_per_response_budget_before_compacting_context():
             )
 
     registry = ToolRegistry()
-    provider = FailingThenAdaptiveProvider()
-    state = AgentState(messages=[
+    provider = FailingThenCompactProvider()
+    long_context = "Detailed failure evidence and build output. " * 1800
+    conversation = [
         AgentMessage(role=MessageRole.SYSTEM, content="system rules"),
-        AgentMessage(role=MessageRole.USER, content="Investigate this failure."),
-    ])
+        AgentMessage(role=MessageRole.USER, content=long_context),
+    ]
+    for index in range(12):
+        conversation.extend([
+            AgentMessage(
+                role=MessageRole.ASSISTANT,
+                content=f"Investigation step {index} collected evidence.",
+            ),
+            AgentMessage(
+                role=MessageRole.TOOL,
+                name="inspect_file",
+                tool_call_id=f"call-{index}",
+                content=json.dumps({
+                    "tool_name": "inspect_file",
+                    "status": "succeeded",
+                    "output": {"file_path": f"src/module_{index}.py", "content": "source detail " * 80},
+                }),
+            ),
+        ])
+    state = AgentState(messages=conversation)
 
     result = AgentOrchestrator(
         provider=provider,
@@ -202,9 +201,10 @@ def test_orchestrator_adjusts_per_response_budget_before_compacting_context():
 
     assert result.status == AgentStatus.COMPLETED
     assert result.provider_size_errors == 1
-    assert result.provider_completion_budget_adjustments == 1
-    assert result.context_compactions == 0
+    assert result.provider_completion_budget_adjustments == 0
+    assert result.context_compactions >= 1
     assert result.provider_tpm_limit == 8000
     assert result.last_requested_tokens == 8657
     assert result.max_completion_tokens_per_response == provider.max_completion_tokens
-    assert provider.max_completion_tokens < 4096
+    assert provider.max_completion_tokens == 4096
+    assert provider.request_chars[1] < provider.request_chars[0]
