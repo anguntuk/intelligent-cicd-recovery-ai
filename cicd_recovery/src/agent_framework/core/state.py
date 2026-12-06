@@ -26,6 +26,21 @@ class AgentState:
     tool_failures: int = 0
     tool_rejections: int = 0
     no_progress_events: int = 0
+    provider_request_attempts: int = 0
+    provider_size_errors: int = 0
+    provider_completion_budget_adjustments: int = 0
+    provider_tpm_limit: int | None = None
+    last_requested_tokens: int | None = None
+    max_completion_tokens_per_response: int | None = None
+    context_compactions: int = 0
+    context_compaction_strength: int = 0
+    last_prompt_characters: int = 0
+    last_provider_error_category: str | None = None
+    tool_result_characters: int = 0
+    evidence_records: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
 
     def add_message(self, message: AgentMessage) -> None:
         self.messages.append(message)

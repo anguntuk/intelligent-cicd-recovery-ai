@@ -129,6 +129,7 @@ assert response.usage.total_tokens == 600
 request = fake_client.chat.completions.last_request
 
 assert request["model"] == "test-model"
+assert request["max_completion_tokens"] == 4096
 assert request["messages"][0]["role"] == "user"
 
 assert request["tools"][0]["function"]["name"] == "inspect_file"
@@ -141,3 +142,52 @@ print("Tools supplied:", len(request["tools"]))
 print("Finish reason:", response.finish_reason.value)
 print("Final answer:", response.message.content)
 print("Token usage:", response.usage)
+
+
+def test_groq_provider_adapts_per_response_budget_to_explicit_tpm_error():
+    provider = GroqProvider(
+        model="openai/gpt-oss-120b",
+        client=fake_client,
+        max_completion_tokens=4096,
+    )
+    error = RuntimeError(
+        "Request too large for model on tokens per minute (TPM): "
+        "Limit 8,000, Requested 8,657"
+    )
+
+    adjustment = provider.adapt_completion_budget_for_error(error)
+
+    assert adjustment is not None
+    assert adjustment["limit"] == 8000
+    assert adjustment["requested"] == 8657
+    assert adjustment["previous_completion_tokens"] == 4096
+    assert adjustment["new_completion_tokens"] < 4096
+    assert provider.max_completion_tokens == adjustment["new_completion_tokens"]
+
+
+def test_groq_provider_does_not_adapt_for_non_tpm_errors():
+    provider = GroqProvider(
+        model="openai/gpt-oss-120b",
+        client=fake_client,
+        max_completion_tokens=4096,
+    )
+
+    assert provider.adapt_completion_budget_for_error(
+        RuntimeError("413 Request Entity Too Large: request body too large")
+    ) is None
+    assert provider.max_completion_tokens == 4096
+
+
+def test_groq_provider_does_not_treat_http_429_as_tpm_payload_budget_error():
+    class RateLimitError(RuntimeError):
+        status_code = 429
+
+    provider = GroqProvider(
+        model="openai/gpt-oss-120b",
+        client=fake_client,
+        max_completion_tokens=4096,
+    )
+    assert provider.adapt_completion_budget_for_error(
+        RateLimitError("tokens per minute rate limit; Limit 8000, Requested 8657")
+    ) is None
+    assert provider.max_completion_tokens == 4096

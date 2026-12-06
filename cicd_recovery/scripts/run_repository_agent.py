@@ -8,11 +8,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_framework.core.evidence_store import EvidenceStore
 from agent_framework.core.models import AgentMessage, MessageRole
 from agent_framework.core.orchestrator import AgentOrchestrator
 from agent_framework.core.state import AgentState
 from agent_framework.providers.groq_provider import GroqProvider
 from agent_framework.safety.policy import SafetyPolicy
+from agent_framework.tools.evidence_tools import GetEvidenceTool, ListEvidenceTool
 from agent_framework.tools.executor import ToolExecutor
 from agent_framework.tools.registry import ToolRegistry
 from agent_framework.tools.repository_toolkit import register_repository_tools
@@ -136,6 +138,7 @@ def _extract_tool_results(state: AgentState) -> list[dict[str, Any]]:
                 "tool_name": payload.get("tool_name", message.name),
                 "status": payload.get("status", "unknown"),
                 "error": payload.get("error"),
+                "evidence_ref": payload.get("evidence_ref"),
                 "cache_reused": payload.get("cache_reused", False),
                 "cached_from_tool_call_id": payload.get("cached_from_tool_call_id"),
             })
@@ -175,6 +178,13 @@ def main() -> int:
     registry = ToolRegistry()
     register_repository_tools(registry=registry, repo_root=repo_root)
 
+    # Full sanitized tool outputs remain in memory for this investigation only.
+    # The agent can retrieve large results in pages without resending them all
+    # in every subsequent model request.
+    evidence_store = EvidenceStore()
+    registry.register(ListEvidenceTool(evidence_store))
+    registry.register(GetEvidenceTool(evidence_store))
+
     # The default SafetyPolicy allows READ_ONLY tools only.
     executor = ToolExecutor(
         registry=registry,
@@ -182,9 +192,14 @@ def main() -> int:
     )
 
     provider = GroqProvider(model=model)
+    inline_result_chars = int(
+        os.environ.get("AGENT_INLINE_TOOL_RESULT_CHARS", "6000")
+    )
     orchestrator = AgentOrchestrator(
         provider=provider,
         executor=executor,
+        evidence_store=evidence_store,
+        inline_result_chars=inline_result_chars,
     )
 
     system_prompt = """You are a read-only CI/CD repository investigation agent.
@@ -228,6 +243,12 @@ FILE-DISCOVERY RULES (MANDATORY BEFORE inspect_file)
 10. Successful identical read-only tool calls may be served from the investigation's result cache.
     If a result includes cache_reused=true, do not repeat that exact request; use the returned evidence
     or make a materially different request. The cache exists only for this investigation.
+11. Large tool results may include evidence_ref. Use list_evidence to browse retained evidence and
+    get_evidence to retrieve the complete sanitized result in line pages. For large text values, use
+    field_path such as output.contents. Evidence is in-memory and
+    scoped to this single investigation; it is not shared with another repository or run.
+12. If the conversation is compacted, treat the evidence index as a pointer to the original results.
+    Retrieve any omitted details with get_evidence rather than guessing or assuming they were absent.
 
 INVESTIGATION QUALITY
 - Follow the evidence chain from the failed step to the code/configuration that reads, creates,
@@ -280,6 +301,21 @@ are advisory only; no remediation or repository write action is authorized. """
         "tool_failures": state.tool_failures,
         "tool_rejections": state.tool_rejections,
         "no_progress_events": state.no_progress_events,
+        "provider_request_attempts": state.provider_request_attempts,
+        "provider_size_errors": state.provider_size_errors,
+        "provider_completion_budget_adjustments": state.provider_completion_budget_adjustments,
+        "provider_tpm_limit": state.provider_tpm_limit,
+        "last_requested_tokens": state.last_requested_tokens,
+        "max_completion_tokens_per_response": state.max_completion_tokens_per_response,
+        "context_compactions": state.context_compactions,
+        "context_compaction_strength": state.context_compaction_strength,
+        "last_prompt_characters": state.last_prompt_characters,
+        "last_provider_error_category": state.last_provider_error_category,
+        "tool_result_characters": state.tool_result_characters,
+        "evidence_records": state.evidence_records,
+        "input_tokens": state.input_tokens,
+        "output_tokens": state.output_tokens,
+        "total_tokens": state.total_tokens,
         "finalization_reason": state.finalization_reason,
         "stop_reason": state.stop_reason,
         "tools_executed": tool_results,
@@ -297,13 +333,19 @@ are advisory only; no remediation or repository write action is authorized. """
         encoding="utf-8",
     )
 
-    tool_lines = [
-        (
-            f"- `{item.get('tool_name', 'unknown')}`: {item.get('status', 'unknown')}"
-            + (" (cached result reused)" if item.get("cache_reused") else "")
+    tool_lines = []
+    for item in tool_results:
+        line = (
+            f"- `{item.get('tool_name', 'unknown')}`: "
+            f"{item.get('status', 'unknown')}"
         )
-        for item in tool_results
-    ] or ["- No tools were executed."]
+        if item.get("cache_reused"):
+            line += " (cached result reused)"
+        if item.get("evidence_ref"):
+            line += f"; evidence `{item['evidence_ref']}`"
+        tool_lines.append(line)
+    if not tool_lines:
+        tool_lines = ["- No tools were executed."]
     markdown = "\n".join([
         "# AI-Assisted Unknown CI/CD Failure Investigation",
         "",
@@ -320,6 +362,18 @@ are advisory only; no remediation or repository write action is authorized. """
         f"- Tool failures: `{state.tool_failures}`",
         f"- Tool rejections: `{state.tool_rejections}`",
         f"- No-progress events: `{state.no_progress_events}`",
+        f"- Provider request attempts: `{state.provider_request_attempts}`",
+        f"- Provider size/TPM errors: `{state.provider_size_errors}`",
+        f"- Completion-budget adjustments: `{state.provider_completion_budget_adjustments}`",
+        f"- Last TPM limit/requested: `{state.provider_tpm_limit}` / `{state.last_requested_tokens}`",
+        f"- Max completion tokens per response: `{state.max_completion_tokens_per_response or provider.max_completion_tokens}`",
+        f"- Context compactions: `{state.context_compactions}`",
+        f"- Last prompt characters (approximate size metric): `{state.last_prompt_characters}`",
+        f"- Tool result characters: `{state.tool_result_characters}`",
+        f"- In-memory evidence records: `{state.evidence_records}`",
+        f"- Input tokens reported by provider: `{state.input_tokens}`",
+        f"- Output tokens reported by provider: `{state.output_tokens}`",
+        f"- Total tokens reported by provider: `{state.total_tokens}`",
         f"- Finalization reason: `{state.finalization_reason or 'not applicable'}`",
         f"- Stop reason: `{state.stop_reason or 'not applicable'}`",
         "",
@@ -342,6 +396,10 @@ are advisory only; no remediation or repository write action is authorized. """
     print(f"LLM interactions: {state.iteration}")
     print(f"Actual tool executions: {state.tool_executions}")
     print(f"Cached result reuses: {state.tool_cache_hits}")
+    print(f"Provider request attempts: {state.provider_request_attempts}")
+    print(f"Context compactions: {state.context_compactions}")
+    print(f"Provider-reported total tokens: {state.total_tokens}")
+    print(f"In-memory evidence records: {state.evidence_records}")
     print(f"Investigation report: {markdown_path}")
     print(markdown)
 

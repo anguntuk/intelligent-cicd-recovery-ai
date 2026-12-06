@@ -1,4 +1,4 @@
-"""LLM/tool orchestration without arbitrary interaction or tool-call ceilings."""
+"""LLM/tool orchestration without arbitrary investigation ceilings."""
 
 from __future__ import annotations
 
@@ -6,7 +6,13 @@ import copy
 import json
 from typing import Any
 
-from agent_framework.core.models import AgentMessage, MessageRole
+from agent_framework.core.context_manager import ConversationContextManager
+from agent_framework.core.evidence_store import EvidenceStore
+from agent_framework.core.models import (
+    AgentMessage,
+    FinishReason,
+    MessageRole,
+)
 from agent_framework.core.state import AgentState, AgentStatus
 from agent_framework.providers.base import LLMProvider
 from agent_framework.tools.executor import ToolExecutor
@@ -15,15 +21,31 @@ from agent_framework.tools.executor import ToolExecutor
 class AgentOrchestrator:
     """Coordinate tool-assisted investigation until completion or a real stop condition.
 
-    Successful results from explicitly cacheable read-only tools are reused for
-    identical calls within the same AgentState/run. Repeated requests that add
-    no new evidence trigger one final-answer turn rather than an arbitrary
-    interaction or tool-call budget.
+    The full sanitized tool results are retained in an in-memory, per-run
+    EvidenceStore. Large results are represented in the model conversation by
+    an evidence reference and preview, and can be fetched with get_evidence.
     """
 
-    def __init__(self, provider: LLMProvider, executor: ToolExecutor):
+    INLINE_RESULT_CHARS = 6000
+
+    def __init__(
+        self,
+        provider: LLMProvider,
+        executor: ToolExecutor,
+        evidence_store: EvidenceStore | None = None,
+        context_manager: ConversationContextManager | None = None,
+        inline_result_chars: int = INLINE_RESULT_CHARS,
+    ):
+        if type(inline_result_chars) is not int or inline_result_chars < 500:
+            raise ValueError("inline_result_chars must be an integer of at least 500")
+
         self.provider = provider
         self.executor = executor
+        self.evidence_store = evidence_store or EvidenceStore()
+        self.context_manager = context_manager or ConversationContextManager(
+            self.evidence_store
+        )
+        self.inline_result_chars = inline_result_chars
 
     @staticmethod
     def _signature(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -37,11 +59,13 @@ class AgentOrchestrator:
 
     @staticmethod
     def _result_fingerprint(result: dict[str, Any]) -> str:
-        """Fingerprint result content without the per-call identifier."""
         stable_result = {
             key: value
             for key, value in result.items()
-            if key not in {"tool_call_id", "cache_reused", "cached_from_tool_call_id"}
+            if key not in {
+                "tool_call_id", "cache_reused", "cached_from_tool_call_id",
+                "evidence_ref",
+            }
         }
         return json.dumps(
             stable_result,
@@ -60,26 +84,205 @@ class AgentOrchestrator:
             name=tool_call.name,
         )
 
+    def _store_and_prepare_result(
+        self,
+        result: dict[str, Any],
+        tool_call,
+    ) -> tuple[dict[str, Any], int]:
+        """Store the complete result, then prepare an LLM-sized representation."""
+        prepared = copy.deepcopy(result)
+        if tool_call.name in {"list_evidence", "get_evidence"}:
+            return prepared, len(json.dumps(prepared, ensure_ascii=False, default=str))
+
+        if not prepared.get("evidence_ref"):
+            evidence_ref = self.evidence_store.add(
+                source=tool_call.name,
+                value=prepared,
+            )
+            prepared["evidence_ref"] = evidence_ref
+        else:
+            evidence_ref = prepared["evidence_ref"]
+
+        serialized = json.dumps(
+            prepared,
+            ensure_ascii=False,
+            default=str,
+        )
+        raw_characters = len(serialized)
+        if len(serialized) <= self.inline_result_chars:
+            return prepared, raw_characters
+
+        output = prepared.get("output")
+        output_text = json.dumps(
+            output,
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        )
+        preview_limit = max(1200, self.inline_result_chars // 2)
+        prepared["output"] = {
+            "truncated_for_model_context": True,
+            "evidence_ref": evidence_ref,
+            "original_output_characters": len(output_text),
+            "preview": output_text[:preview_limit],
+            "preview_truncated": len(output_text) > preview_limit,
+            "retrieval_instruction": (
+                "Use get_evidence with this evidence_id and line pagination "
+                "to inspect the complete original result."
+            ),
+        }
+        return prepared, raw_characters
+
+    def _provider_messages(self, state: AgentState) -> list[AgentMessage]:
+        if state.context_compaction_strength > 0:
+            return self.context_manager.compact_messages(
+                state.messages,
+                strength=state.context_compaction_strength,
+            )
+        return list(state.messages)
+
+    def _generate_with_adaptive_context(
+        self,
+        state: AgentState,
+        tools,
+        continuation_text: str | None = None,
+    ):
+        """Retry only when Groq explicitly rejects request size/TPM.
+
+        Every retry must produce a smaller provider-facing conversation. There
+        is no fixed retry count; compaction ends when no further useful
+        reduction can be made.
+        """
+        while True:
+            if continuation_text is not None:
+                messages = self.context_manager.final_continuation_messages(
+                    state.messages,
+                    continuation_text,
+                    strength=state.context_compaction_strength,
+                )
+            else:
+                messages = self._provider_messages(state)
+            state.provider_request_attempts += 1
+            state.last_prompt_characters = (
+                self.context_manager.estimate_message_chars(messages)
+            )
+            configured_completion_budget = getattr(
+                self.provider, "max_completion_tokens", None
+            )
+            if configured_completion_budget is not None:
+                state.max_completion_tokens_per_response = int(
+                    configured_completion_budget
+                )
+            try:
+                response = self.provider.generate_response(
+                    messages=messages,
+                    tools=tools,
+                )
+                state.last_provider_error_category = None
+                usage = getattr(response, "usage", None)
+                if usage is not None:
+                    state.input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
+                    state.output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
+                    state.total_tokens += int(getattr(usage, "total_tokens", 0) or 0)
+                return response
+            except Exception as exc:
+                if not self.context_manager.is_context_size_error(exc):
+                    state.last_provider_error_category = "provider_error"
+                    raise
+
+                state.provider_size_errors += 1
+                state.last_provider_error_category = "request_size_or_tpm"
+
+                # A Groq TPM error may be caused partly by the reserved
+                # completion allowance. Reduce that per-response allowance
+                # first; this does not limit the total investigation or final
+                # answer because length-limited answers are continued later.
+                budget_adjuster = getattr(
+                    self.provider, "adapt_completion_budget_for_error", None
+                )
+                adjustment = budget_adjuster(exc) if callable(budget_adjuster) else None
+                if adjustment:
+                    state.provider_completion_budget_adjustments += 1
+                    state.provider_tpm_limit = adjustment["limit"]
+                    state.last_requested_tokens = adjustment["requested"]
+                    state.max_completion_tokens_per_response = adjustment[
+                        "new_completion_tokens"
+                    ]
+                    state.last_provider_error_category = "tpm_budget_adjusted"
+                    continue
+
+                old_size = self.context_manager.estimate_message_chars(messages)
+                next_strength = state.context_compaction_strength + 1
+                previous_candidate_size: int | None = None
+                compacted = None
+
+                # Some compaction stages (for example, adding an evidence
+                # index) can be larger before a later stage shortens a large
+                # initial failure context. Continue until a smaller view is
+                # found or the compaction representation stops changing.
+                while True:
+                    if continuation_text is not None:
+                        candidate = self.context_manager.final_continuation_messages(
+                            state.messages,
+                            continuation_text,
+                            strength=next_strength,
+                        )
+                    else:
+                        candidate = self.context_manager.compact_messages(
+                            state.messages,
+                            strength=next_strength,
+                        )
+                    candidate_size = self.context_manager.estimate_message_chars(
+                        candidate
+                    )
+                    if candidate_size < old_size:
+                        compacted = candidate
+                        break
+                    if previous_candidate_size == candidate_size:
+                        break
+                    previous_candidate_size = candidate_size
+                    next_strength += 1
+
+                if compacted is None:
+                    raise RuntimeError(
+                        "Provider rejected the request for size/TPM, and the "
+                        "conversation could not be compacted further without "
+                        "discarding its evidence references. Original provider "
+                        f"error: {type(exc).__name__}: {exc}"
+                    ) from exc
+
+                state.context_compaction_strength = next_strength
+                state.context_compactions += 1
+                state.evidence_records = self.evidence_store.count
+
     def run(self, state: AgentState) -> AgentState:
         if state.status != AgentStatus.RUNNING:
             raise ValueError("Agent state is not running")
 
-        # These maps exist only for this investigation. They are not persisted
-        # and are never shared with another repository or workflow run.
         successful_result_cache: dict[str, dict[str, Any]] = {}
         replayed_signatures: set[str] = set()
         last_result_fingerprints: dict[str, str] = {}
-
         finalization_requested = False
+        continuing_final_answer = False
+        final_answer_parts: list[str] = []
+        last_final_part = ""
 
         while state.status == AgentStatus.RUNNING:
-            available_tools = [] if finalization_requested else self.executor.get_definitions()
-            state.iteration += 1
+            available_tools = (
+                []
+                if finalization_requested or continuing_final_answer
+                else self.executor.get_definitions()
+            )
 
+            state.iteration += 1
             try:
-                response = self.provider.generate_response(
-                    messages=state.messages,
-                    tools=available_tools,
+                response = self._generate_with_adaptive_context(
+                    state,
+                    available_tools,
+                    continuation_text=(
+                        "\n\n".join(final_answer_parts)
+                        if continuing_final_answer else None
+                    ),
                 )
             except Exception as exc:
                 state.stop(f"LLM provider error: {type(exc).__name__}: {exc}")
@@ -89,7 +292,7 @@ class AgentOrchestrator:
             state.add_message(assistant_message)
 
             if assistant_message.tool_calls:
-                if finalization_requested:
+                if finalization_requested or continuing_final_answer:
                     state.stop(
                         "The provider requested additional tools after the "
                         "orchestrator requested a final answer due to no progress."
@@ -100,14 +303,16 @@ class AgentOrchestrator:
                 turn_detected_repeated_result = False
 
                 for tool_call in assistant_message.tool_calls:
+                    raw_characters = 0
                     state.tool_calls_requested += 1
-                    signature = self._signature(tool_call.name, tool_call.arguments)
+                    signature = self._signature(
+                        tool_call.name,
+                        tool_call.arguments,
+                    )
                     cacheable = self.executor.is_cacheable(tool_call.name)
 
                     if cacheable and signature in successful_result_cache:
                         if signature in replayed_signatures:
-                            # The same successful result has already been replayed
-                            # once. Repeating it again cannot add evidence.
                             state.no_progress_events += 1
                             turn_detected_repeated_result = True
                             result = {
@@ -118,33 +323,33 @@ class AgentOrchestrator:
                                 "error": {
                                     "type": "NoProgressDetected",
                                     "message": (
-                                        "This exact read-only request has already "
-                                        "been executed and its result returned. "
-                                        "Use that evidence or make a materially "
-                                        "different request."
+                                        "This exact read-only request and its result "
+                                        "have already been returned. Use that evidence "
+                                        "or make a materially different request."
                                     ),
                                 },
                             }
                             state.tool_rejections += 1
                         else:
-                            cached_result = copy.deepcopy(successful_result_cache[signature])
-                            cached_result["tool_call_id"] = tool_call.id
-                            cached_result["cache_reused"] = True
-                            cached_result["cached_from_tool_call_id"] = (
+                            result = copy.deepcopy(
+                                successful_result_cache[signature]
+                            )
+                            result["tool_call_id"] = tool_call.id
+                            result["cache_reused"] = True
+                            result["cached_from_tool_call_id"] = (
                                 successful_result_cache[signature]["tool_call_id"]
                             )
                             replayed_signatures.add(signature)
                             state.tool_cache_hits += 1
-                            result = cached_result
+                            result, raw_characters = self._store_and_prepare_result(
+                                result, tool_call
+                            )
                     else:
                         try:
                             tool_result = self.executor.execute(tool_call)
                             state.tool_executions += 1
                             result = tool_result.to_dict()
                         except Exception as exc:
-                            # ToolExecutor normally returns a ToolExecutionResult
-                            # for tool failures. This branch protects the agent
-                            # from unexpected executor-level exceptions.
                             state.tool_executions += 1
                             result = {
                                 "tool_call_id": tool_call.id,
@@ -165,22 +370,34 @@ class AgentOrchestrator:
 
                         fingerprint = self._result_fingerprint(result)
                         previous_fingerprint = last_result_fingerprints.get(signature)
-
                         if previous_fingerprint == fingerprint:
-                            # A non-cacheable or failed call returned exactly
-                            # the same result again; this is no new evidence.
                             state.no_progress_events += 1
                             turn_detected_repeated_result = True
                         else:
                             turn_added_new_evidence = True
-
                         last_result_fingerprints[signature] = fingerprint
 
-                        if cacheable and status == "succeeded":
-                            successful_result_cache[signature] = copy.deepcopy(result)
+                        if status == "succeeded":
+                            result, raw_characters = self._store_and_prepare_result(
+                                result, tool_call
+                            )
+                            if cacheable:
+                                successful_result_cache[signature] = copy.deepcopy(
+                                    result
+                                )
+                        else:
+                            # Keep sanitized failures available to the current model
+                            # turn, but do not add failed attempts to the Knowledge Manager.
+                            result, raw_characters = self._store_and_prepare_result(
+                                result, tool_call
+                            )
 
+                    state.tool_result_characters += raw_characters or len(
+                        json.dumps(result, ensure_ascii=False, default=str)
+                    )
                     state.add_message(self._tool_message(tool_call, result))
 
+                state.evidence_records = self.evidence_store.count
                 if turn_detected_repeated_result and not turn_added_new_evidence:
                     finalization_requested = True
                     state.finalization_reason = (
@@ -192,18 +409,51 @@ class AgentOrchestrator:
                             content=(
                                 "The investigation has repeated previously executed "
                                 "requests and produced no new evidence. Do not request "
-                                "more tools. Use the evidence already in this conversation "
-                                "to provide the final diagnosis, recommended next steps, "
-                                "and any uncertainty."
+                                "more tools. Use the evidence already collected to "
+                                "provide the final diagnosis, recommended next steps, "
+                                "and remaining uncertainty."
                             ),
                         )
                     )
-
                 continue
 
             content = assistant_message.content
             if isinstance(content, str) and content.strip():
-                state.complete(content)
+                if continuing_final_answer:
+                    if content.strip() == last_final_part.strip():
+                        state.stop(
+                            "Final-answer continuation repeated the previous text "
+                            "without adding new content."
+                        )
+                        break
+                    final_answer_parts.append(content)
+                    last_final_part = content
+                elif response.finish_reason == FinishReason.LENGTH:
+                    continuing_final_answer = True
+                    final_answer_parts.append(content)
+                    last_final_part = content
+
+                if response.finish_reason == FinishReason.LENGTH:
+                    # The per-response generation allowance is not an overall
+                    # diagnosis-length limit. Continue the final report in a
+                    # subsequent request with tools disabled.
+                    state.add_message(
+                        AgentMessage(
+                            role=MessageRole.USER,
+                            content=(
+                                "Continue the final investigation report from where "
+                                "the previous response ended. Do not repeat the prior "
+                                "text. Finish the requested sections and clearly state "
+                                "any remaining uncertainty."
+                            ),
+                        )
+                    )
+                    continue
+
+                if continuing_final_answer:
+                    state.complete("\n\n".join(final_answer_parts))
+                else:
+                    state.complete(content)
             else:
                 state.stop("LLM returned neither tool calls nor final content.")
 

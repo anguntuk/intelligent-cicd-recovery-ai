@@ -1,5 +1,6 @@
 
 from collections.abc import Mapping, Sequence
+import re
 from typing import Any
 
 from agent_framework.core.models import (
@@ -18,9 +19,9 @@ from agent_framework.providers.groq_mapping import (
 
 
 class GroqProvider(LLMProvider):
-    """
-    Groq implementation of our generic LLMProvider interface.
-    """
+    """Groq implementation with adaptive per-response token budgeting."""
+
+    MIN_ADAPTIVE_COMPLETION_TOKENS = 256
 
     def __init__(
         self,
@@ -29,6 +30,7 @@ class GroqProvider(LLMProvider):
         timeout: float = 30.0,
         max_retries: int = 2,
         client: Any | None = None,
+        max_completion_tokens: int | None = None,
     ):
 
         if not isinstance(model, str) or not model.strip():
@@ -40,7 +42,22 @@ class GroqProvider(LLMProvider):
         if max_retries < 0:
             raise ValueError("max_retries cannot be negative")
 
+        configured_completion_tokens = max_completion_tokens
+        if configured_completion_tokens is None:
+            import os
+
+            raw_value = os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "4096")
+            try:
+                configured_completion_tokens = int(raw_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "GROQ_MAX_COMPLETION_TOKENS must be a positive integer"
+                ) from exc
+        if type(configured_completion_tokens) is not int or configured_completion_tokens < 1:
+            raise ValueError("max_completion_tokens must be a positive integer")
+
         self.model = model
+        self.max_completion_tokens = configured_completion_tokens
 
         # Allow a fake client during testing.
         # Otherwise, initialize the official Groq SDK.
@@ -63,6 +80,63 @@ class GroqProvider(LLMProvider):
         else:
             self.client = client
 
+    @staticmethod
+    def _parse_tpm_limit_error(error: Exception) -> tuple[int, int] | None:
+        """Return (limit, requested) only for explicit Groq TPM errors."""
+        message = str(error)
+        folded = message.casefold()
+        status_code = getattr(error, "status_code", None)
+        if status_code == 429 or "429 too many requests" in folded:
+            return None
+        if "tokens per minute" not in folded and "tpm" not in folded:
+            return None
+        match = re.search(
+            r"Limit\s+([\d,]+)\s*,\s*Requested\s+([\d,]+)",
+            message,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        try:
+            return int(match.group(1).replace(",", "")), int(
+                match.group(2).replace(",", "")
+            )
+        except ValueError:
+            return None
+
+    def adapt_completion_budget_for_error(self, error: Exception) -> dict[str, int] | None:
+        """Reduce only this response's token allowance after an explicit TPM rejection.
+
+        This is not an investigation/tool-call limit. Longer answers continue in
+        subsequent responses, and context compaction remains available when the
+        prompt itself is still too large.
+        """
+        parsed = self._parse_tpm_limit_error(error)
+        if parsed is None:
+            return None
+
+        limit, requested = parsed
+        current = self.max_completion_tokens
+        if requested <= limit or current <= self.MIN_ADAPTIVE_COMPLETION_TOKENS:
+            return None
+
+        overage = requested - limit
+        headroom = max(128, current // 20)
+        revised = max(
+            self.MIN_ADAPTIVE_COMPLETION_TOKENS,
+            current - overage - headroom,
+        )
+        if revised >= current:
+            return None
+
+        self.max_completion_tokens = revised
+        return {
+            "limit": limit,
+            "requested": requested,
+            "previous_completion_tokens": current,
+            "new_completion_tokens": revised,
+        }
+
     def generate_response(
         self,
         messages: Sequence[AgentMessage],
@@ -79,6 +153,10 @@ class GroqProvider(LLMProvider):
         request: dict[str, Any] = {
             "model": self.model,
             "messages": groq_messages,
+            # Groq may reserve the model's default completion allowance when
+            # this is omitted. Make the per-response allowance explicit; the
+            # orchestrator can continue a longer final answer across responses.
+            "max_completion_tokens": self.max_completion_tokens,
         }
 
         # 3. Add available tools when supplied
