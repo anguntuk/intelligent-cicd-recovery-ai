@@ -2,9 +2,10 @@ from pathlib import Path
 
 from cicd_recovery.rules import load_rules, match_rules
 
-ROOT = Path(__file__).resolve().parents[1]
-RULES = load_rules(ROOT / "config" / "rules.yaml")
-FIXTURES = ROOT / "fixtures" / "logs"
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+RULES = load_rules(PACKAGE_ROOT / "config" / "rules.yaml")
+FIXTURES = WORKSPACE_ROOT / "fixtures" / "logs"
 
 
 def test_known_fixtures_match_expected_rules() -> None:

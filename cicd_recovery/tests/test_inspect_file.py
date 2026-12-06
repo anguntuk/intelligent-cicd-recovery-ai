@@ -46,11 +46,15 @@ def test_rejects_missing_or_invalid_file_path(
         tool.execute({"file_path": file_path})  # type: ignore[dict-item]
 
 
-def test_rejects_absolute_path(repo_root: Path, tool: InspectFileTool) -> None:
-    absolute_path = repo_root / "frontend" / "scripts" / "build.js"
+def test_rejects_absolute_path_outside_repository(
+    tmp_path: Path,
+    tool: InspectFileTool,
+) -> None:
+    outside_path = tmp_path / "outside.txt"
+    outside_path.write_text("outside", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="Absolute paths are not allowed"):
-        tool.execute({"file_path": str(absolute_path)})
+    with pytest.raises(ValueError, match="outside the repository root"):
+        tool.execute({"file_path": str(outside_path)})
 
 
 def test_rejects_path_traversal_outside_repository(tool: InspectFileTool) -> None:
@@ -68,18 +72,18 @@ def test_rejects_directory_instead_of_file(tool: InspectFileTool) -> None:
         tool.execute({"file_path": "frontend/scripts"})
 
 
-def test_rejects_file_larger_than_configured_limit(
+def test_reads_large_file_by_page(
     repo_root: Path,
     tool: InspectFileTool,
 ) -> None:
     large_file = repo_root / "large.txt"
-    large_file.write_text(
-        "x" * (tool.MAX_FILE_SIZE_BYTES + 1),
-        encoding="utf-8",
-    )
+    large_file.write_text("x" * 3000, encoding="utf-8")
 
-    with pytest.raises(ValueError, match="maximum allowed size"):
-        tool.execute({"file_path": "large.txt"})
+    result = tool.execute({"file_path": "large.txt", "max_lines": 1})
+
+    assert result["contents"] == "x" * 3000
+    assert result["start_line"] == 1
+    assert result["end_line"] == 1
 
 
 def test_rejects_non_utf8_file(repo_root: Path, tool: InspectFileTool) -> None:
