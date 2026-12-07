@@ -164,6 +164,10 @@ class EvidenceStore:
     def get_record(self, evidence_id: str) -> EvidenceRecord | None:
         return self._records.get(evidence_id)
 
+    def iter_records(self) -> tuple[EvidenceRecord, ...]:
+        """Return a stable, read-only snapshot of records in insertion order."""
+        return tuple(self._records.values())
+
     @property
     def count(self) -> int:
         return len(self._records)

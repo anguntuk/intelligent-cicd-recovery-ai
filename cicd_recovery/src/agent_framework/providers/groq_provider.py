@@ -138,11 +138,16 @@ class GroqProvider(LLMProvider):
             request["reasoning_format"] = "hidden"
             request["reasoning_effort"] = self.reasoning_effort
 
-        # 3. Add available tools when supplied
+        # 3. Make tool availability explicit. In finalization, an empty list
+        # means tools are disabled; do not rely only on model-side defaults.
         if tools:
-
             request["tools"] = tools_to_groq(list(tools))
             request["tool_choice"] = "auto"
+        else:
+            request["tool_choice"] = "none"
+            # Final-answer requests are text-only. A deterministic temperature
+            # reduces stochastic tool-call attempts during this phase.
+            request["temperature"] = 0
 
         # 4. Call the Groq API
         completion = self.client.chat.completions.create(

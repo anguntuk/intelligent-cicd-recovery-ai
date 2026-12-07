@@ -42,6 +42,10 @@ class AgentState:
     last_response_reasoning_characters: int = 0
     empty_response_events: int = 0
     empty_response_retries: int = 0
+    finalization_tool_call_errors: int = 0
+    finalization_retry_count: int = 0
+    finalization_fallback_used: bool = False
+    last_finalization_error: str | None = None
     last_provider_error_category: str | None = None
     tool_result_characters: int = 0
     evidence_records: int = 0

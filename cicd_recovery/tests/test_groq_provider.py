@@ -195,3 +195,19 @@ def test_gpt_oss_provider_uses_hidden_reasoning_format_and_medium_effort():
 
     assert request["reasoning_format"] == "hidden"
     assert request["reasoning_effort"] == "medium"
+
+
+def test_groq_provider_explicitly_disables_tools_for_finalization_requests():
+    finalization_client = FakeGroqClient(fake_response)
+    finalization_provider = GroqProvider(
+        model="openai/gpt-oss-120b",
+        client=finalization_client,
+        max_completion_tokens=4096,
+    )
+
+    finalization_provider.generate_response(messages=messages, tools=[])
+    request = finalization_client.chat.completions.last_request
+
+    assert "tools" not in request
+    assert request["tool_choice"] == "none"
+    assert request["temperature"] == 0

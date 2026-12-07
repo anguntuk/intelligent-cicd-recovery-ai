@@ -166,6 +166,9 @@ class AgentOrchestrator:
         state: AgentState,
         tools,
         continuation_text: str | None = None,
+        *,
+        finalization: bool = False,
+        finalization_retry_note: str | None = None,
     ):
         """Retry oversized requests by compacting context, not shrinking the answer.
 
@@ -174,11 +177,13 @@ class AgentOrchestrator:
         model has enough room to reason and produce a diagnosis.
         """
         while True:
-            if continuation_text is not None:
-                messages = self.context_manager.final_continuation_messages(
+            if finalization or continuation_text is not None:
+                messages = self.context_manager.finalization_messages(
                     state.messages,
-                    continuation_text,
-                    strength=state.context_compaction_strength,
+                    reason=state.finalization_reason,
+                    strength=max(2, state.context_compaction_strength),
+                    retry_note=finalization_retry_note,
+                    continuation_text=continuation_text,
                 )
             else:
                 messages = self._provider_messages(state)
@@ -254,11 +259,13 @@ class AgentOrchestrator:
                     target_fraction = 0.82
 
                 while True:
-                    if continuation_text is not None:
-                        candidate = self.context_manager.final_continuation_messages(
+                    if finalization or continuation_text is not None:
+                        candidate = self.context_manager.finalization_messages(
                             state.messages,
-                            continuation_text,
+                            reason=state.finalization_reason,
                             strength=next_strength,
+                            retry_note=finalization_retry_note,
+                            continuation_text=continuation_text,
                         )
                     else:
                         candidate = self.context_manager.compact_messages(
@@ -299,6 +306,55 @@ class AgentOrchestrator:
                 # request is not counted as a new investigation turn.
                 continue
 
+    @staticmethod
+    def _is_tool_call_blocked_error(exc: Exception) -> bool:
+        text = str(exc).casefold()
+        return any(
+            marker in text
+            for marker in (
+                "tool choice is none",
+                "tool call validation failed",
+                "tool_use_failed",
+                "model called a tool",
+            )
+        )
+
+    def _recover_finalization_tool_attempt(
+        self,
+        state: AgentState,
+        detail: str,
+    ) -> bool:
+        """Retry one blocked finalizer tool attempt, then emit an honest fallback.
+
+        This is a bounded recovery for a single provider protocol error, not a
+        ceiling on investigation turns or tool calls.
+        """
+        state.finalization_tool_call_errors += 1
+        state.last_finalization_error = detail[:2000]
+        state.last_provider_error_category = "tool_call_during_finalization"
+        if state.finalization_retry_count < 1:
+            state.finalization_retry_count += 1
+            state.finalization_reason = (
+                (state.finalization_reason or "Investigation finalization")
+                + " A previous finalization attempt tried to call a tool."
+            )
+            state.context_compaction_strength = max(
+                3, state.context_compaction_strength
+            )
+            state.context_compactions += 1
+            return True
+
+        state.finalization_fallback_used = True
+        state.final_answer = self.context_manager.fallback_evidence_report(
+            state.messages,
+            reason=detail,
+        )
+        state.stop(
+            "The provider repeatedly attempted a tool call during text-only "
+            "finalization; returned an evidence-only fallback report."
+        )
+        return False
+
     def run(self, state: AgentState) -> AgentState:
         if state.status != AgentStatus.RUNNING:
             raise ValueError("Agent state is not running")
@@ -319,6 +375,7 @@ class AgentOrchestrator:
             )
 
             state.iteration += 1
+            is_finalization_turn = finalization_requested or continuing_final_answer
             try:
                 response = self._generate_with_adaptive_context(
                     state,
@@ -327,21 +384,39 @@ class AgentOrchestrator:
                         "\n\n".join(final_answer_parts)
                         if continuing_final_answer else None
                     ),
+                    finalization=is_finalization_turn,
+                    finalization_retry_note=(
+                        "A previous attempt tried to invoke a function. This request "
+                        "is text-only: return the requested report as plain Markdown "
+                        "and do not emit a function/tool call."
+                        if state.finalization_retry_count else None
+                    ),
                 )
             except Exception as exc:
+                if is_finalization_turn and self._is_tool_call_blocked_error(exc):
+                    should_retry = self._recover_finalization_tool_attempt(
+                        state,
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                    if should_retry:
+                        continue
+                    break
+                state.last_provider_error_category = "provider_error"
                 state.stop(f"LLM provider error: {type(exc).__name__}: {exc}")
                 break
 
             assistant_message = response.message
+            if assistant_message.tool_calls and is_finalization_turn:
+                should_retry = self._recover_finalization_tool_attempt(
+                    state,
+                    "The model returned a tool call during a text-only finalization turn.",
+                )
+                if should_retry:
+                    continue
+                break
             state.add_message(assistant_message)
 
             if assistant_message.tool_calls:
-                if finalization_requested or continuing_final_answer:
-                    state.stop(
-                        "The provider requested additional tools after the "
-                        "orchestrator requested a final answer due to no progress."
-                    )
-                    break
 
                 turn_added_new_evidence = False
                 turn_detected_repeated_result = False
