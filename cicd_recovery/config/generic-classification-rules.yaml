@@ -1,0 +1,334 @@
+version: 1
+
+# Raw signatures from different runtimes and tools are normalized into these shared
+# technology-neutral signals. The rules below classify signals; they do not prescribe
+# remediation, retries, approvals, or executable commands.
+signals:
+  - id: resource.not_found
+    strength: high
+    patterns:
+      - '(?i)\bENOENT\b'
+      - '(?i)\bFileNotFoundError\b'
+      - '(?i)\bFileNotFoundException\b'
+      - '(?i)No such file or directory'
+      - '(?i)The system cannot find the file specified'
+      - '(?i)cannot find the path specified'
+      - '(?i)path does not exist'
+
+  - id: configuration.missing
+    strength: high
+    patterns:
+      - '(?i)(missing|not found|does not exist|no such file)[^\n]*(configuration|config)( file)?'
+      - '(?i)(configuration|config)(uration)? file[^\n]*(missing|not found|does not exist|ENOENT)'
+      - '(?i)(configuration|config) file is required'
+
+  - id: configuration.invalid
+    strength: high
+    patterns:
+      - '(?i)invalid configuration'
+      - '(?i)configuration validation failed'
+      - '(?i)(failed|unable) to parse (the )?(configuration|config)'
+      - '(?i)malformed (configuration|config)(uration)? file'
+      - '(?i)(configuration|config) file[^\n]*(invalid|malformed|parse error)'
+
+  - id: dependency.resolution_conflict
+    strength: high
+    patterns:
+      - '(?i)\bERESOLVE\b'
+      - '(?i)unable to resolve dependency tree'
+      - '(?i)conflicting peer dependenc(y|ies)'
+      - '(?i)dependency resolution failed'
+      - '(?i)could not resolve (all )?(dependencies|dependency|artifacts|packages)'
+      - '(?i)ERR_PNPM_PEER_DEP_ISSUES|YN0002|YN0060'
+      - '(?i)dependency convergence (error|failure)'
+      - '(?i)could not resolve all files for configuration'
+      - '(?i)failed to resolve (dependencies|dependency|artifacts|packages)'
+      - '(?i)version solving failed'
+      - '(?i)ResolutionImpossible'
+      - '(?i)NU1107|NU1605'
+
+  - id: authentication.failed
+    strength: high
+    patterns:
+      - '(?i)\b401 Unauthorized\b'
+      - '(?i)\bE401\b'
+      - '(?i)\bENEEDAUTH\b'
+      - '(?i)authentication failed'
+      - '(?i)authentication is required'
+      - '(?i)invalid (access )?token'
+      - '(?i)invalid credentials'
+      - '(?i)not authenticated'
+
+  - id: authorization.denied
+    strength: high
+    patterns:
+      - '(?i)\b403 Forbidden\b'
+      - '(?i)\bE403\b'
+      - '(?i)permission denied'
+      - '(?i)access denied'
+      - '(?i)not authorized'
+      - '(?i)insufficient permissions'
+      - '(?i)operation is not permitted'
+
+  - id: network.connection_failed
+    strength: high
+    patterns:
+      - '(?i)\bETIMEDOUT\b'
+      - '(?i)\bECONNRESET\b'
+      - '(?i)\bEAI_AGAIN\b'
+      - '(?i)\bECONNREFUSED\b'
+      - '(?i)connection timed out'
+      - '(?i)connection refused'
+      - '(?i)failed to connect'
+      - '(?i)unable to connect'
+      - '(?i)could not resolve host'
+      - '(?i)temporary failure in name resolution'
+      - '(?i)network is unreachable'
+      - '(?i)no route to host'
+
+  - id: compilation.error
+    strength: high
+    patterns:
+      - '(?i)\berror CS[0-9]{4,5}\b'
+      - '(?i)\berror TS[0-9]{4,5}\b'
+      - '(?i)\berror NG[0-9]{3,5}\b'
+      - '(?i)\berror\[E[0-9]+\]'
+      - '(?i)cannot find symbol'
+      - '(?i)compilation failed'
+      - '(?i)failed to compile'
+      - '(?i)module build failed'
+      - '(?i)compiler error'
+      - '(?i)syntax error'
+      - '(?i)SyntaxError:'
+      - '(?i)could not compile'
+      - '(?i)undefined: [A-Za-z_][A-Za-z0-9_]*'
+      - '(?i)build failed:.*compile'
+
+  - id: test.execution_failed
+    strength: high
+    patterns:
+      - '(?i)Test Suites:.*failed'
+      - '(?i)Tests?: [0-9]+ failed'
+      - '(?i)Tests run: [0-9]+, Failures: [1-9][0-9]*'
+      - '(?i)\bFAILED\b.*::'
+      - '(?i)^--- FAIL:'
+      - '(?i)^not ok [0-9]+'
+      - '(?i)AssertionError'
+      - '(?i)tests? failed'
+      - '(?i)test run failed'
+
+  - id: quality.lint_failed
+    strength: high
+    patterns:
+      - '(?i)lint(ing)? (check )?(failed|failure|error)'
+      - '(?i)ESLint found problems'
+      - '(?i)pylint.*(error|failed)'
+      - '(?i)ruff.*(error|failed)'
+      - '(?i)checkstyle.*(error|failed)'
+      - '(?i)static analysis.*(failed|error)'
+      - '(?i)quality gate failed'
+
+  - id: security.policy_violation
+    strength: high
+    patterns:
+      - '(?i)SECURITY_GATE_FAILURE'
+      - '(?i)security gate failed'
+      - '(?i)security policy violation'
+      - '(?i)policy violation.*(security|vulnerabilit)'
+      - '(?i)(critical|high) vulnerabilities? found'
+      - '(?i)vulnerability scan failed'
+
+  - id: resource.out_of_memory
+    strength: high
+    patterns:
+      - '(?i)out of memory'
+      - '(?i)\bOOMKilled\b'
+      - '(?i)cannot allocate memory'
+      - '(?i)Java heap space'
+      - '(?i)heap out of memory'
+      - '(?i)Allocation failed.*heap'
+
+  - id: resource.disk_full
+    strength: high
+    patterns:
+      - '(?i)no space left on device'
+      - '(?i)disk quota exceeded'
+      - '(?i)not enough disk space'
+      - '(?i)insufficient storage space'
+
+  - id: artifact.transfer_failed
+    strength: high
+    patterns:
+      - '(?i)upload-artifact.*(failed|error)'
+      - '(?i)download-artifact.*(failed|error)'
+      - '(?i)failed to (upload|download|publish) artifact'
+      - '(?i)artifact transfer failed'
+      - '(?i)failed to (upload|download|push|pull) (artifact|image)'
+      - '(?i)Failed to CreateArtifact'
+      - '(?i)Artifact storage quota has been hit'
+
+  - id: deployment.failed
+    strength: high
+    patterns:
+      - '(?i)deployment failed'
+      - '(?i)deploy(ment)? .*failed'
+      - '(?i)rollout failed'
+      - '(?i)rollout status.*(timeout|failed)'
+      - '(?i)deployment health check failed'
+      - '(?i)helm upgrade failed'
+      - '(?i)readiness probe failed'
+
+  - id: infrastructure.provisioning_failed
+    strength: high
+    patterns:
+      - '(?i)terraform (apply|plan) failed'
+      - '(?i)cloudformation.*CREATE_FAILED'
+      - '(?i)infrastructure provisioning failed'
+      - '(?i)failed to create (resource|instance|cluster|network)'
+      - '(?i)resource creation failed'
+
+  - id: runner.interrupted
+    strength: high
+    patterns:
+      - '(?i)hosted runner lost communication'
+      - '(?i)runner.*lost communication'
+      - '(?i)runner has received a shutdown signal'
+
+  - id: execution.timed_out
+    strength: medium
+    patterns:
+      - '(?i)operation timed out'
+      - '(?i)execution timed out'
+      - '(?i)deadline exceeded'
+      - '(?i)maximum execution time exceeded'
+      - '(?i)timed out waiting for'
+
+  - id: build.failed
+    strength: medium
+    patterns:
+      - '(?i)BUILD_FAILURE_INJECTED'
+      - '(?i)build failed'
+      - '(?i)build failure'
+      - '(?i)failed to build'
+      - '(?i)could not build'
+      - '(?i)build process exited with code [1-9]'
+
+rules:
+  - id: generic_security_gate_failure
+    category: security_gate_failure
+    title: Security policy or vulnerability gate failure
+    priority: 120
+    any_signals: [security.policy_violation]
+    confidence: high
+
+  - id: generic_configuration_failure
+    category: configuration_failure
+    title: Required configuration is missing or invalid
+    priority: 115
+    any_signals: [configuration.missing, configuration.invalid]
+    confidence: high
+
+  - id: generic_resource_exhaustion
+    category: resource_exhaustion
+    title: Execution resource capacity exhausted
+    priority: 110
+    any_signals: [resource.out_of_memory, resource.disk_full]
+    confidence: high
+
+  - id: generic_missing_required_resource
+    category: missing_required_resource
+    title: Required file or resource was not found
+    priority: 105
+    any_signals: [resource.not_found]
+    confidence: high
+
+  - id: generic_dependency_resolution_failure
+    category: dependency_resolution_failure
+    title: Dependency versions or constraints could not be resolved
+    priority: 100
+    any_signals: [dependency.resolution_conflict]
+    confidence: high
+
+  - id: generic_authentication_failure
+    category: authentication_failure
+    title: Authentication or credential validation failed
+    priority: 98
+    any_signals: [authentication.failed]
+    confidence: high
+
+  - id: generic_authorization_failure
+    category: authorization_failure
+    title: Access was denied by a permission or authorization boundary
+    priority: 97
+    any_signals: [authorization.denied]
+    confidence: high
+
+  - id: generic_network_connectivity_failure
+    category: network_connectivity_failure
+    title: Network connection or name resolution failed
+    priority: 95
+    any_signals: [network.connection_failed]
+    confidence: high
+
+  - id: generic_compilation_failure
+    category: compilation_failure
+    title: Source compilation or language-level validation failed
+    priority: 92
+    any_signals: [compilation.error]
+    confidence: high
+
+  - id: generic_test_failure
+    category: test_failure
+    title: Automated test execution or assertion failed
+    priority: 90
+    any_signals: [test.execution_failed]
+    confidence: high
+
+  - id: generic_lint_or_quality_gate_failure
+    category: lint_or_quality_gate_failure
+    title: Lint or static quality gate failed
+    priority: 88
+    any_signals: [quality.lint_failed]
+    confidence: high
+
+  - id: generic_artifact_transfer_failure
+    category: artifact_transfer_failure
+    title: Build artifact transfer or publication failed
+    priority: 86
+    any_signals: [artifact.transfer_failed]
+    confidence: high
+
+  - id: generic_deployment_failure
+    category: deployment_failure
+    title: Application deployment or rollout failed
+    priority: 84
+    any_signals: [deployment.failed]
+    confidence: high
+
+  - id: generic_infrastructure_failure
+    category: infrastructure_failure
+    title: Infrastructure provisioning failed
+    priority: 82
+    any_signals: [infrastructure.provisioning_failed]
+    confidence: high
+
+  - id: generic_runner_interruption
+    category: runner_interruption
+    title: CI runner or workflow execution was interrupted
+    priority: 80
+    any_signals: [runner.interrupted]
+    confidence: high
+
+  - id: generic_timeout_failure
+    category: timeout_failure
+    title: An operation exceeded its allowed execution time
+    priority: 78
+    any_signals: [execution.timed_out]
+    confidence: medium
+
+  - id: generic_build_failure
+    category: build_failure
+    title: Build process failed without a more specific compilation classification
+    priority: 70
+    any_signals: [build.failed]
+    confidence: medium

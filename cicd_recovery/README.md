@@ -1,6 +1,6 @@
 # Intelligent CI/CD Failure Recovery
 
-A Python-based, rule-driven CI/CD failure diagnosis and controlled remediation prototype for GitHub Actions. The current implementation uses a Node.js frontend as its demonstration application and performs deterministic recovery without an AI model.
+A Python-based CI/CD failure diagnosis and controlled-remediation platform prototype for GitHub Actions. The repository uses a Node.js frontend as its demonstration application. The current workflow combines a legacy deterministic diagnosis/remediation path, an additive language-independent generic classifier, and a read-only Groq-backed Agentic AI investigation path for unknown failures.
 
 The default workflow uses two separate human approval gates, isolated remediation, validation, an auditable patch handoff, and an explicitly dispatched post-remediation CI run. A manually maintained `verified` flag can bypass those human gates for a recipe that has already been verified; all execution, validation, patch-integrity, branch-safety, commit/push, and post-push CI checks remain active.
 
@@ -12,21 +12,22 @@ The default workflow uses two separate human approval gates, isolated remediatio
 
 1. [Goals and current scope](#goals-and-current-scope)
 2. [Architecture](#architecture)
-3. [End-to-end workflow](#end-to-end-workflow)
-4. [Repository layout](#repository-layout)
-5. [Requirements](#requirements)
-6. [Local development setup](#local-development-setup)
-7. [Run the local diagnosis and tests](#run-the-local-diagnosis-and-tests)
-8. [Controlled frontend failure scenario](#controlled-frontend-failure-scenario)
-9. [GitHub Actions configuration](#github-actions-configuration)
-10. [Human approval gates and deadlines](#human-approval-gates-and-deadlines)
-11. [Remediation recipe and safety controls](#remediation-recipe-and-safety-controls)
-12. [Patch, audit, and artifact handling](#patch-audit-and-artifact-handling)
-13. [Commit, push, and post-remediation CI](#commit-push-and-post-remediation-ci)
-14. [Permissions and security model](#permissions-and-security-model)
-15. [Troubleshooting](#troubleshooting)
-16. [Operator checklist](#operator-checklist)
-17. [Known limitations and next work](#known-limitations-and-next-work)
+3. [Generic language-independent classification](#generic-language-independent-classification)
+4. [End-to-end workflow](#end-to-end-workflow)
+5. [Repository layout](#repository-layout)
+6. [Requirements](#requirements)
+7. [Local development setup](#local-development-setup)
+8. [Run the local diagnosis and tests](#run-the-local-diagnosis-and-tests)
+9. [Controlled frontend failure scenario](#controlled-frontend-failure-scenario)
+10. [GitHub Actions configuration](#github-actions-configuration)
+11. [Human approval gates and deadlines](#human-approval-gates-and-deadlines)
+12. [Remediation recipe and safety controls](#remediation-recipe-and-safety-controls)
+13. [Patch, audit, and artifact handling](#patch-audit-and-artifact-handling)
+14. [Commit, push, and post-remediation CI](#commit-push-and-post-remediation-ci)
+15. [Permissions and security model](#permissions-and-security-model)
+16. [Troubleshooting](#troubleshooting)
+17. [Operator checklist](#operator-checklist)
+18. [Known limitations and next work](#known-limitations-and-next-work)
 
 ---
 
@@ -36,7 +37,8 @@ The project aims to:
 
 - Identify common CI/CD failures from GitHub Actions run metadata, failed jobs, failed steps, and logs.
 - Redact common credential patterns before producing diagnosis evidence.
-- Classify failures using deterministic rules in `config/rules.yaml`.
+- Classify the current pilot's supported failures using deterministic rules in `config/rules.yaml`.
+- Produce an additional language-independent classification using normalized signals and `config/generic-classification-rules.yaml`.
 - Evaluate whether a failure is eligible for a controlled remediation recipe.
 - Require human approval before executing a remediation by default; allow a manually verified recipe to use the explicit no-human-gate path.
 - Apply narrowly scoped source changes in a temporary GitHub Actions workspace.
@@ -47,7 +49,10 @@ The project aims to:
 
 ### What is implemented today
 
-- Deterministic rule-based diagnosis; AI is disabled.
+- Legacy deterministic rule-based diagnosis and remediation policy preview using `config/rules.yaml`.
+- An additive generic classification controller that normalizes cross-technology error signatures into shared signals and classifies them using `config/generic-classification-rules.yaml`. This result is advisory in the current rollout and does not yet drive workflow routing or remediation.
+- A read-only Groq-backed Agentic AI investigation job for failures routed to the unknown-failure path. The agent can list repository files, search and inspect source files, and retrieve evidence; it does not modify repository files or perform remediation.
+- Per-investigation in-memory Evidence Store and Context Manager for retaining tool evidence and managing the model-facing context. Both are temporary and discarded when the agent process ends.
 - A policy evaluator that identifies remediation eligibility and approval requirements.
 - A dedicated unknown-failure route that creates a sanitized engineering-triage record without entering either approval gate.
 - One deterministic executor recipe: `frontend_title_mismatch_v2`.
@@ -59,7 +64,9 @@ The project aims to:
 
 ### What is not implemented
 
-- No Copilot, Bedrock, LLM, or other AI diagnosis/recommendation path.
+- No AI-generated code changes, AI-driven remediation execution, or automatic promotion of AI findings into trusted recovery knowledge.
+- No repository Knowledge Manager, shared recovery playbook registry, or scheduled knowledge-promotion engine yet.
+- The new generic classification result is not yet the source of truth for workflow routing; the existing `diagnosis.category` and `config/rules.yaml` continue to control the current pilot flow.
 - No generic source-code repair for every detected category.
 - No automatic retry loop or automatic second remediation after post-push CI failure.
 - No automatic rollback of a commit that has already been pushed if post-push CI fails.
@@ -131,7 +138,49 @@ The workflows are separate:
 - `.github/workflows/frontend-ci.yml` runs the application CI pipeline.
 - `.github/workflows/debug-frontend.yml` runs diagnosis, approval, remediation, review, commit/push, and post-push verification.
 
-The Python controller lives under `src/cicd_recovery/`. Rules are externalized in `config/rules.yaml`; remediation logic is intentionally implemented in code rather than accepting arbitrary shell commands from rules or log content. The `verified` property is a manual, per-recipe policy flag: `false` keeps both human approval gates and watchdogs; `true` bypasses only those gates for the exact supported recipe. Automated validation, patch review/integrity, source-SHA checks, commit/push authorization, and post-push CI verification remain in the path. Unknown and mixed-unknown failures are always routed to investigation only.
+The Python controller lives under `src/cicd_recovery/`. Rules are externalized in `config/rules.yaml`; remediation logic is intentionally implemented in code rather than accepting arbitrary shell commands from rules or log content. The `verified` property is a manual, per-recipe policy flag: `false` keeps both human approval gates and watchdogs; `true` bypasses only those gates for the exact supported recipe. Automated validation, patch review/integrity, source-SHA checks, commit/push authorization, and post-push CI verification remain in the path. Unknown and mixed-unknown failures are always excluded from remediation and approval jobs. A separate read-only AI investigation job runs after the unknown-failure triage artifact has been validated.
+
+---
+
+## Generic language-independent classification
+
+The project now contains a second, additive classification path intended to recognize common CI/CD failure categories across programming languages, frameworks, build tools, and platforms. It is introduced alongside the existing deterministic rules so the current workflow behavior can be preserved while the generic taxonomy is validated.
+
+### Classification pipeline
+
+```text
+Sanitized CI/CD log + job/step context
+                |
+                v
+       Evidence normalizer
+                |
+                v
+   Technology-neutral signals
+                |
+                v
+ Generic classification rules
+                |
+                v
+  Normalized failure category
+```
+
+The normalizer recognizes different runtime/tool spellings and maps them to common signals. For example, Node.js `ENOENT`, Python `FileNotFoundError`, Java `FileNotFoundException`, Go `no such file or directory`, and .NET `FileNotFoundException` can map to the shared signal `resource.not_found`. The classifier then maps that signal to `missing_required_resource`.
+
+### Current generic categories
+
+The initial catalog includes: `missing_required_resource`, `configuration_failure`, `dependency_resolution_failure`, `authentication_failure`, `authorization_failure`, `network_connectivity_failure`, `compilation_failure`, `build_failure`, `test_failure`, `lint_or_quality_gate_failure`, `security_gate_failure`, `resource_exhaustion`, `artifact_transfer_failure`, `deployment_failure`, `infrastructure_failure`, `runner_interruption`, and `timeout_failure`. Unmatched evidence returns `unknown_failure`; the classifier does not guess a category.
+
+### Configuration and code
+
+- `config/generic-classification-rules.yaml` defines technology-neutral signals and category rules.
+- `src/cicd_recovery/classification/normalizer.py` maps raw error forms to normalized signals.
+- `src/cicd_recovery/classification/rule_loader.py` validates and loads the generic catalog.
+- `src/cicd_recovery/classification/classifier.py` selects the highest-priority applicable category and reports other matching rule IDs.
+- `src/cicd_recovery/classification/models.py` defines the normalized evidence and classification result contracts.
+
+The result is added to each analysis as `generic_classification`. The highest-priority matching category is primary; additional matching rule IDs are retained for diagnostics. The configured `confidence` is a qualitative rule label, not a statistical probability. The existing `diagnosis` object, including `diagnosis.category`, remains unchanged and continues to drive current GitHub Actions routing and remediation checks. The generic classifier does not contain remediation commands, retry permissions, approval flags, or repository-specific recovery procedures.
+
+This is an initial shared taxonomy, not a claim of complete language coverage. New error signatures should be added as normalized signals and validated with fixtures from multiple technologies before they are relied on. Technology-specific extraction adapters may be added later, but they must emit the same common signal contract rather than create separate rules engines.
 
 ---
 
@@ -184,7 +233,7 @@ The workflow then takes the dedicated `unknown-failure-triage` job:
 3. Creates a triage summary with the failed job/step context, sanitized log excerpt, reason no rule matched, and a deterministic engineering investigation checklist.
 4. Uploads the diagnosis JSON and triage summary as an `unknown-failure-triage-<run-id>` artifact.
 
-**Unknown failures do not enter `remediation-approval`, `remediation-commit-approval`, or either approval watchdog.** The workflow sets the approval output to `false` whenever an unknown analysis is present, and all remediation/approval/commit jobs have an additional explicit unknown-failure exclusion. A human engineer investigates the incident outside the remediation approval process. No AI model is called, no fix is proposed automatically, and no code change or retry is authorized.
+**Unknown failures do not enter `remediation-approval`, `remediation-commit-approval`, or either approval watchdog.** The workflow sets the approval output to `false` whenever an unknown analysis is present, and all remediation/approval/commit jobs have an additional explicit unknown-failure exclusion. A separate `unknown-failure-agent-investigation` job runs after the manual-triage artifact and exact source revision are verified. It invokes the Groq-backed agent in read-only mode. The agent may produce an advisory diagnosis and recovery suggestions, but it cannot modify source files, request remediation approval, commit, push, or retry CI.
 
 This rule is deliberately conservative for mixed reports too: if any failed job is classified as unknown, the whole run is routed to manual triage and automatic remediation is blocked.
 
@@ -279,59 +328,44 @@ intelligent-cicd-recovery-ai/
 │   └── workflows/
 │       ├── frontend-ci.yml
 │       └── debug-frontend.yml
-├── config/
-│   └── rules.yaml
-├── fixtures/
-│   └── logs/
-│       ├── build_failure.log
-│       ├── dependency_conflict.log
-│       ├── lint_failure.log
-│       ├── out_of_memory.log
-│       ├── registry_auth.log
-│       ├── registry_timeout.log
-│       ├── security_gate_failure.log
-│       ├── typecheck_failure.log
-│       ├── unit_test_failure.log
-│       └── unknown_failure.log
+├── cicd_recovery/
+│   ├── config/
+│   │   ├── rules.yaml
+│   │   └── generic-classification-rules.yaml
+│   ├── fixtures/
+│   │   └── logs/
+│   ├── scripts/
+│   │   └── run_repository_agent.py
+│   ├── src/
+│   │   ├── agent_framework/
+│   │   │   ├── core/
+│   │   │   ├── providers/
+│   │   │   ├── safety/
+│   │   │   └── tools/
+│   │   └── cicd_recovery/
+│   │       ├── classification/
+│   │       ├── evidence/
+│   │       ├── governance/
+│   │       ├── integrations/github/
+│   │       ├── analyzer.py
+│   │       ├── cli.py
+│   │       ├── remediation.py
+│   │       └── rules.py
+│   ├── tests/
+│   ├── reports/
+│   ├── docs/
+│   ├── templates/
+│   ├── .env.example
+│   ├── README.md
+│   ├── pyproject.toml
+│   └── requirements.txt
 ├── frontend/
 │   ├── package.json
 │   ├── package-lock.json
 │   ├── scripts/
-│   │   ├── build.js
-│   │   ├── lint-check.js
-│   │   └── typecheck-check.js
 │   ├── src/
-│   │   └── index.html
 │   └── test/
-│       ├── app.test.js
-│       └── known-issue-demo.test.js
-├── reports/
-│   └── .gitkeep
-├── src/
-│   └── cicd_recovery/
-│       ├── __init__.py
-│       ├── analyzer.py
-│       ├── cli.py
-│       ├── github_api.py
-│       ├── policy.py
-│       ├── redaction.py
-│       ├── rules.py
-│       └── remediation.py
-├── tests/
-│   ├── test_analyzer.py
-│   ├── test_github_api.py
-│   ├── test_policy.py
-│   ├── test_redaction.py
-│   ├── test_remediation_executor.py
-│   ├── test_remediation_reporting.py
-│   ├── test_rules.py
-│   ├── test_run_scope.py
-│   └── test_workflow_unknown_routing.py
-├── .env.example
-├── .gitignore
-├── pyproject.toml
-├── README.md
-└── requirements.txt
+└── .gitignore
 ```
 
 The project may contain additional tests or implementation files as the prototype evolves. Keep generated output such as `.venv/`, `__pycache__/`, `.pytest_cache/`, `frontend/node_modules/`, `frontend/dist/`, and generated report JSON out of Git.
@@ -966,6 +1000,9 @@ Do not interpret a skipped job as a failure by itself. Skips are expected for su
 3. **Evaluate attempt tracking.** Add durable incident/run history before enforcing retry or remediation-attempt limits across separate workflow runs.
 4. **Test safety cases.** Include unsupported failures, validation failures and rollback, missing/misconfigured approval environments, approval rejection/expiry, branch advancement, patch-integrity mismatch, push rejection, dispatch failure, and post-push CI failure.
 5. **Prepare the production trust model.** Move privileged workflow orchestration to the protected default branch after review; do not make a feature-branch-controlled workflow the final production authority for write-capable actions.
-6. **Consider AI only after deterministic behavior is measured.** Any future AI component should recommend or explain actions without bypassing rule eligibility, semantic preconditions, manually configured verification state, allowlists, validation, rollback, or audit controls.
+6. **Expand generic classification carefully.** Add normalized signals and category rules only with fixtures representing multiple languages, frameworks, and build tools; keep the generic result advisory until accuracy and workflow compatibility are demonstrated.
+7. **Build the repository Knowledge Manager and shared recovery playbooks.** Store only human-approved, successfully verified recovery procedures; keep per-investigation evidence and model context temporary.
+8. **Add controlled knowledge promotion.** Generalize common verified procedures across repositories only after cross-project testing and human review.
+9. **Keep AI investigation read-only.** Any future AI-generated recovery proposal must pass policy checks, isolated execution, validation, human approval, publishing controls, and exact post-recovery CI verification.
 
 The prototype should be evaluated on repeatability, diagnosis accuracy, remediation success rate, rollback reliability, approval enforcement, audit completeness, and post-push CI outcomes. No patentability or novelty conclusion is implied by this README.

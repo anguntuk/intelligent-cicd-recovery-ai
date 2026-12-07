@@ -260,6 +260,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ steps.gate.outputs.run_id }}
+          CICD_RECOVERY_GENERIC_RULES: ${{ github.workspace }}/controller/cicd_recovery/config/generic-classification-rules.yaml
 
         run: |
           set -euo pipefail
@@ -297,6 +298,13 @@ jobs:
           fi
 
           REPORT="${REPORTS[0]}"
+
+          GENERIC_CATEGORY=$(jq -r '
+            (.analyses[]?.generic_classification.category // "unknown_failure")
+          ' "$REPORT" | sort -u | paste -sd ',' -)
+
+          # Generic classification is advisory via .generic_classification.category;
+          # legacy .diagnosis.category remains the routing authority.
 
           UNKNOWN_FAILURE=$(jq -r '
             (.routing.unknown_failure_present // false) == true
@@ -400,6 +408,7 @@ jobs:
             echo "- Supported recipe: $SUPPORTED_RECIPE"
             echo "- Manually verified recipe: $VERIFIED_RECIPE"
             echo "- Effective approval required: $EFFECTIVE_APPROVAL_REQUIRED"
+            echo "- Generic classification (advisory): $GENERIC_CATEGORY"
             echo "- Unknown failure detected: $UNKNOWN_FAILURE"
             if [[ "$UNKNOWN_FAILURE" == "true" ]]; then
               echo "- Route: AI-assisted read-only engineering investigation; no remediation approval gate"

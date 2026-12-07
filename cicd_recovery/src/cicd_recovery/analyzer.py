@@ -4,14 +4,15 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from cicd_recovery.classification.classifier import get_default_classifier
 from cicd_recovery.governance.policy import evaluate_remediation_policy
 from cicd_recovery.evidence.redaction import redact_text
 from cicd_recovery.rules import Rule, RuleMatch, match_rules
 
 UNKNOWN_RECOMMENDATION = (
-    "No configured rule matched the available evidence. This failure is routed to manual "
-    "engineering investigation only. Review the failed step and surrounding sanitized logs, "
-    "confirm the root cause, and add a tested rule if this pattern is reusable."
+    "No legacy workflow/remediation rule matched the available evidence. The separate generic "
+    "classification may still provide an advisory category. Review both classifications, the "
+    "failed step and sanitized logs; confirm the root cause before selecting any recovery."
 )
 
 UNKNOWN_TRIAGE_ACTIONS = (
@@ -20,8 +21,8 @@ UNKNOWN_TRIAGE_ACTIONS = (
     "Check dependent services, credentials, runner state, configuration and external systems "
     "that the failed step relies on.",
     "Reproduce the issue safely outside the production deployment path where possible.",
-    "After the root cause is confirmed, propose a versioned rule and regression fixture for "
-    "engineering review; do not promote a rule directly from this incident.",
+    "After the root cause is confirmed, propose a generic signal/category update and regression "
+    "fixture for engineering review; do not promote a rule directly from this incident.",
 )
 
 
@@ -31,6 +32,9 @@ def analyze_job(
 ) -> dict[str, Any]:
     safe_log = redact_text(raw_log)
     matches: list[RuleMatch] = match_rules(safe_log, rules)
+    # Additive, language-independent classification. The legacy diagnosis below remains
+    # authoritative for existing workflow routing and remediation compatibility.
+    generic_classification = get_default_classifier().classify(safe_log, job=job).to_dict()
     steps = job.get("steps") or []
     failed_steps = [
         {"name": step.get("name", "(unnamed step)"), "conclusion": step.get("conclusion")}
@@ -64,7 +68,10 @@ def analyze_job(
         unknown_triage = {
             "route": "manual_engineering_investigation",
             "status": "requires_investigation",
-            "reason": "No configured rule matched the sanitized failure evidence.",
+            "reason": (
+                "No legacy workflow/remediation rule matched the sanitized evidence. "
+                "The generic classification is advisory and does not authorize recovery."
+            ),
             "approval_required": False,
             "remediation_allowed": False,
             "commit_allowed": False,
@@ -87,6 +94,7 @@ def analyze_job(
         "job_name": job.get("name", "(unnamed job)"),
         "job_conclusion": job.get("conclusion"),
         "failed_steps": failed_steps,
+        "generic_classification": generic_classification,
         "diagnosis": {
             "category": category,
             "title": title,
@@ -135,7 +143,14 @@ def build_report(
             "unknown_failure_remediation_allowed": False,
         },
         "limitations": [
-            "Diagnosis uses deterministic configured rules; no AI model is invoked.",
+            (
+                "The current CLI diagnosis uses deterministic rules; the parallel generic "
+                "classifier is advisory and does not drive workflow routing yet."
+            ),
+            (
+                "The read-only Agentic AI investigation runs as a separate GitHub Actions job "
+                "for unknown failures; it is not invoked by this diagnosis CLI."
+            ),
             "A matching signature is a diagnostic hypothesis and must be checked against context.",
             "Remediation is policy-preview only: no code fix is generated or applied.",
             "Validation commands are reported but not executed.",

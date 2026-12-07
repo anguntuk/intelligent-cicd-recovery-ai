@@ -85,6 +85,12 @@ def _print_report_summary(report: dict[str, Any]) -> None:
         step_names = ", ".join(s.get("name", "(unnamed)") for s in analysis.get("failed_steps", []))
         print(f"Failed step: {step_names or 'not reported'}")
         print(f"Category   : {diagnosis.get('category')}\nDiagnosis  : {diagnosis.get('title')}")
+        generic = analysis.get("generic_classification", {})
+        print(
+            "Generic category: "
+            f"{generic.get('category', 'not available')} "
+            f"(confidence: {generic.get('confidence', 'unknown')})"
+        )
         print("Rule IDs   : " + (", ".join(diagnosis.get("matched_rule_ids", [])) or "none (unknown)"))
         unknown_triage = diagnosis.get("unknown_triage")
         if unknown_triage:
@@ -185,6 +191,8 @@ def _append_github_step_summary(report: dict[str, Any]) -> None:
             f"- **Failed step(s):** {names}",
             f"- **Log scope:** {analysis.get('log_scope', 'full job log')}",
             f"- **Category:** `{diagnosis.get('category', 'unknown')}`",
+            "- **Generic category:** "
+            f"`{analysis.get('generic_classification', {}).get('category', 'unknown_failure')}`",
             "- **Matched rules:** " + (", ".join(diagnosis.get("matched_rule_ids", [])) or "none"), "",
         ])
         unknown_triage = diagnosis.get("unknown_triage")
