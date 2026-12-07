@@ -5,6 +5,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
+from agent_framework.core.evidence_store import EvidenceStoreRequestError
 from agent_framework.core.models import (
     ToolCall,
     ToolDefinition,
@@ -23,8 +24,17 @@ from agent_framework.tools.audit import (
 from agent_framework.tools.registry import ToolRegistry
 
 
-def _safe_tool_error_message(tool_name: str, exc: Exception) -> str:
-    """Expose actionable, sanitized errors for repository inspection tools."""
+def _safe_tool_error_details(
+    tool_name: str, exc: Exception
+) -> tuple[str, str, str, str]:
+    """Return (type, code, category, message) without exposing unsafe values."""
+    if isinstance(exc, EvidenceStoreRequestError):
+        return (
+            type(exc).__name__,
+            exc.error_code,
+            exc.error_category,
+            exc.public_message,
+        )
 
     # jsonschema.ValidationError is intentionally handled without echoing the
     # rejected value; model-generated arguments may contain sensitive data.
@@ -32,20 +42,34 @@ def _safe_tool_error_message(tool_name: str, exc: Exception) -> str:
         field_path = ".".join(str(part) for part in exc.absolute_path)
         location = f" at '{field_path}'" if field_path else ""
         return (
-            f"Invalid arguments{location} for tool '{tool_name}'. "
-            "Check required fields and parameter types."
+            type(exc).__name__,
+            "invalid_tool_arguments",
+            "request_validation",
+            (
+                f"Invalid arguments{location} for tool '{tool_name}'. "
+                "Check required fields and parameter types."
+            ),
         )
 
-    # InspectFileTool raises controlled ValueError/TypeError messages for
-    # expected path, encoding and pagination problems. Redact before returning
-    # the reason to the agent; never expose arbitrary exception strings from
+    # InspectFileTool exposes controlled path/encoding errors. Redact before
+    # returning the reason to the agent; do not echo arbitrary errors from
     # other tools.
     if tool_name == "inspect_file" and isinstance(exc, (ValueError, TypeError)):
         detail = redact_sensitive_text(str(exc)).strip()
         if detail:
-            return detail[:500]
+            return (
+                type(exc).__name__,
+                "inspect_file_request_or_io_error",
+                "repository_inspection",
+                detail[:500],
+            )
 
-    return "Unexpected tool execution error. Check sanitized diagnostics."
+    return (
+        type(exc).__name__,
+        "unexpected_tool_execution_error",
+        "tool_runtime",
+        "Unexpected tool execution error. Check the diagnostic code and sanitized audit details.",
+    )
 
 
 class ToolExecutor:
@@ -93,6 +117,8 @@ class ToolExecutor:
         arguments: Any = None,
         result: Any = None,
         error: Exception | None = None,
+        error_code: str | None = None,
+        error_category: str | None = None,
     ) -> None:
 
         argument_keys = (
@@ -123,6 +149,8 @@ class ToolExecutor:
                 if error is not None
                 else None
             ),
+            error_code=error_code,
+            error_category=error_category,
         )
 
         self.audit_logger.record(event)
@@ -147,6 +175,8 @@ class ToolExecutor:
                 status=AuditStatus.REJECTED,
                 start_time=start_time,
                 error=exc,
+                error_code="tool_not_registered",
+                error_category="tool_resolution",
             )
 
             return ToolExecutionResult(
@@ -155,6 +185,8 @@ class ToolExecutor:
                 status=ToolExecutionStatus.REJECTED,
                 error_type="ToolNotFoundError",
                 error_message="Requested tool is not registered.",
+                error_code="tool_not_registered",
+                error_category="tool_resolution",
             )
 
         access_level = tool.access_level.value
@@ -176,6 +208,8 @@ class ToolExecutor:
                 access_level=access_level,
                 arguments=arguments,
                 error=exc,
+                error_code="tool_permission_denied",
+                error_category="safety_policy",
             )
 
             return ToolExecutionResult(
@@ -186,6 +220,8 @@ class ToolExecutor:
                 error_message=(
                     "Operation is not permitted by the current safety policy."
                 ),
+                error_code="tool_permission_denied",
+                error_category="safety_policy",
             )
 
         authorization = AuthorizationDecision.ALLOWED
@@ -212,23 +248,41 @@ class ToolExecutor:
             result = tool.execute(arguments)
 
         except Exception as exc:
+            error_type, error_code, error_category, error_message = (
+                _safe_tool_error_details(tool.name, exc)
+            )
+            is_evidence_request_error = isinstance(exc, EvidenceStoreRequestError)
+            execution_status = (
+                ToolExecutionStatus.REJECTED
+                if is_evidence_request_error
+                else ToolExecutionStatus.FAILED
+            )
+            audit_status = (
+                AuditStatus.REJECTED
+                if is_evidence_request_error
+                else AuditStatus.FAILED
+            )
 
             self._record_event(
                 tool_call=tool_call,
                 authorization=authorization,
-                status=AuditStatus.FAILED,
+                status=audit_status,
                 start_time=start_time,
                 access_level=access_level,
                 arguments=arguments,
                 error=exc,
+                error_code=error_code,
+                error_category=error_category,
             )
 
             return ToolExecutionResult(
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.name,
-                status=ToolExecutionStatus.FAILED,
-                error_type=type(exc).__name__,
-                error_message=_safe_tool_error_message(tool.name, exc),
+                status=execution_status,
+                error_type=error_type,
+                error_message=error_message,
+                error_code=error_code,
+                error_category=error_category,
             )
 
         # 5. Record successful execution

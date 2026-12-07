@@ -12,6 +12,50 @@ from dataclasses import dataclass
 from typing import Any
 
 
+class EvidenceStoreRequestError(ValueError):
+    """Base class for safe, model-correctable evidence retrieval requests."""
+
+    error_code = "invalid_evidence_request"
+    error_category = "request_validation"
+    public_message = "The evidence request is invalid. Check the evidence ID and retrieval parameters."
+
+    def __str__(self) -> str:
+        return self.public_message
+
+
+class EvidenceNotFoundError(EvidenceStoreRequestError):
+    error_code = "evidence_not_found"
+    public_message = (
+        "The requested evidence ID is not available in this investigation. "
+        "Call list_evidence and use an ID from the returned records."
+    )
+
+
+class EvidenceFieldPathError(EvidenceStoreRequestError):
+    error_code = "evidence_field_path_not_found"
+    public_message = (
+        "The requested field_path is not present in this evidence record. "
+        "Call list_evidence for the record summary, omit field_path to inspect the full result, "
+        "or use a field path supported by the stored result."
+    )
+
+
+class EvidenceFieldIndexError(EvidenceStoreRequestError):
+    error_code = "evidence_field_index_out_of_range"
+    public_message = (
+        "The requested list index is outside the selected evidence field. "
+        "Inspect the parent field or choose an index shown in the evidence."
+    )
+
+
+class EvidencePaginationError(EvidenceStoreRequestError):
+    error_code = "invalid_evidence_pagination"
+    public_message = (
+        "Evidence pagination parameters are invalid. start_line must be at least 1 "
+        "and line_count must be a positive integer."
+    )
+
+
 @dataclass(frozen=True)
 class EvidenceRecord:
     evidence_id: str
@@ -80,9 +124,9 @@ class EvidenceStore:
 
     def list_page(self, offset: int = 0, page_size: int = 25) -> dict[str, Any]:
         if type(offset) is not int or offset < 0:
-            raise ValueError("offset must be a non-negative integer")
+            raise EvidencePaginationError()
         if type(page_size) is not int or page_size < 1:
-            raise ValueError("page_size must be a positive integer")
+            raise EvidencePaginationError()
 
         records = list(self._records.values())
         selected = records[offset : offset + page_size]
@@ -111,13 +155,13 @@ class EvidenceStore:
         field_path: str | None = None,
     ) -> dict[str, Any]:
         if type(start_line) is not int or start_line < 1:
-            raise ValueError("start_line must be a positive integer")
+            raise EvidencePaginationError()
         if type(line_count) is not int or line_count < 1:
-            raise ValueError("line_count must be a positive integer")
+            raise EvidencePaginationError()
 
         record = self._records.get(evidence_id)
         if record is None:
-            raise ValueError(f"Unknown evidence_id: {evidence_id}")
+            raise EvidenceNotFoundError()
 
         selected_value: Any = record.value
         if field_path:
@@ -127,10 +171,10 @@ class EvidenceStore:
                 elif isinstance(selected_value, list) and part.isdigit():
                     index = int(part)
                     if index >= len(selected_value):
-                        raise ValueError("field_path index is outside the stored result")
+                        raise EvidenceFieldIndexError()
                     selected_value = selected_value[index]
                 else:
-                    raise ValueError("field_path does not exist in the stored evidence")
+                    raise EvidenceFieldPathError()
 
         if field_path and isinstance(selected_value, str):
             selected_content = selected_value

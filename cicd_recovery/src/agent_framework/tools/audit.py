@@ -33,6 +33,8 @@ class ToolAuditEvent:
     access_level: str | None = None
     result_type: str | None = None
     error_type: str | None = None
+    error_code: str | None = None
+    error_category: str | None = None
 
     timestamp: str = field(
         default_factory=lambda:

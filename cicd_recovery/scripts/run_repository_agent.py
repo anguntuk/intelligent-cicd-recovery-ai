@@ -138,6 +138,8 @@ def _extract_tool_results(state: AgentState) -> list[dict[str, Any]]:
                 "tool_name": payload.get("tool_name", message.name),
                 "status": payload.get("status", "unknown"),
                 "error": payload.get("error"),
+                "request_summary": payload.get("request_summary"),
+                "no_progress_detected": payload.get("no_progress_detected", False),
                 "evidence_ref": payload.get("evidence_ref"),
                 "cache_reused": payload.get("cache_reused", False),
                 "cached_from_tool_call_id": payload.get("cached_from_tool_call_id"),
@@ -301,6 +303,7 @@ are advisory only; no remediation or repository write action is authorized. """
         "tool_cache_hits": state.tool_cache_hits,
         "tool_failures": state.tool_failures,
         "tool_rejections": state.tool_rejections,
+        "tool_no_progress_guard_events": state.tool_no_progress_guard_events,
         "no_progress_events": state.no_progress_events,
         "provider_request_attempts": state.provider_request_attempts,
         "provider_size_errors": state.provider_size_errors,
@@ -331,6 +334,11 @@ are advisory only; no remediation or repository write action is authorized. """
         "finalization_reason": state.finalization_reason,
         "stop_reason": state.stop_reason,
         "tools_executed": tool_results,
+        "tool_diagnostics": [
+            item for item in tool_results
+            if item.get("status") in {"failed", "rejected", "no_progress"}
+            or item.get("no_progress_detected") is True
+        ],
         "final_answer": final_answer,
         "remediation_performed": False,
         "commit_performed": False,
@@ -355,6 +363,29 @@ are advisory only; no remediation or repository write action is authorized. """
             line += " (cached result reused)"
         if item.get("evidence_ref"):
             line += f"; evidence `{item['evidence_ref']}`"
+        if item.get("no_progress_detected"):
+            line += "; no_progress_guard=true"
+        if item.get("cache_reused"):
+            cached_from = item.get("cached_from_tool_call_id")
+            if cached_from:
+                line += f"; cached from `{cached_from}`"
+        request_summary = item.get("request_summary")
+        if request_summary:
+            line += "; request=" + json.dumps(
+                request_summary, ensure_ascii=False, sort_keys=True
+            )
+        error = item.get("error")
+        if isinstance(error, dict):
+            code = error.get("code")
+            category = error.get("category")
+            message = error.get("message")
+            if code:
+                line += f"; error_code=`{code}`"
+            if category:
+                line += f"; error_category=`{category}`"
+            if message:
+                safe_message = str(message).replace("\n", " ")[:400]
+                line += f"; error_message=`{safe_message}`"
         tool_lines.append(line)
     if not tool_lines:
         tool_lines = ["- No tools were executed."]
@@ -373,6 +404,7 @@ are advisory only; no remediation or repository write action is authorized. """
         f"- Cached result reuses: `{state.tool_cache_hits}`",
         f"- Tool failures: `{state.tool_failures}`",
         f"- Tool rejections: `{state.tool_rejections}`",
+        f"- Tool no-progress guard events: `{state.tool_no_progress_guard_events}`",
         f"- No-progress events: `{state.no_progress_events}`",
         f"- Provider request attempts: `{state.provider_request_attempts}`",
         f"- Provider size/TPM errors: `{state.provider_size_errors}`",

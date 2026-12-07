@@ -66,6 +66,8 @@ class ToolExecutionResult:
 
     error_type: str | None = None
     error_message: str | None = None
+    error_code: str | None = None
+    error_category: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
 
@@ -75,6 +77,8 @@ class ToolExecutionResult:
             error = {
                 "type": self.error_type,
                 "message": self.error_message,
+                "code": self.error_code,
+                "category": self.error_category,
             }
 
         return {

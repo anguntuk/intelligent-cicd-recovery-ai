@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import re
+from pathlib import PurePosixPath
 from typing import Any
 
 from agent_framework.core.context_manager import ConversationContextManager
@@ -15,6 +18,7 @@ from agent_framework.core.models import (
 )
 from agent_framework.core.state import AgentState, AgentStatus
 from agent_framework.providers.base import LLMProvider
+from agent_framework.safety.repository_access import redact_sensitive_text
 from agent_framework.tools.executor import ToolExecutor
 
 
@@ -56,6 +60,103 @@ class AgentOrchestrator:
             ensure_ascii=False,
             default=str,
         )
+
+    @staticmethod
+    def _safe_request_summary(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Summarize tool arguments for reports without logging raw search text/secrets."""
+        summary: dict[str, Any] = {
+            "argument_names": sorted(str(key) for key in arguments),
+        }
+
+        if tool_name == "get_evidence":
+            evidence_id = arguments.get("evidence_id")
+            if isinstance(evidence_id, str) and re.fullmatch(r"EV-\d{6}", evidence_id):
+                summary["evidence_id"] = evidence_id
+            elif evidence_id is not None:
+                summary["evidence_id_format"] = "invalid_or_unrecognized"
+
+            field_path = arguments.get("field_path")
+            if isinstance(field_path, str):
+                safe_field_path = redact_sensitive_text(field_path).strip()
+                if safe_field_path and len(safe_field_path) <= 160 and re.fullmatch(
+                    r"[A-Za-z0-9_.\-/]+", safe_field_path
+                ):
+                    summary["field_path"] = safe_field_path
+                else:
+                    summary["field_path"] = "provided_but_redacted_or_unrecognized"
+
+            for key in ("start_line", "line_count"):
+                value = arguments.get(key)
+                if type(value) is int:
+                    summary[key] = value
+
+        elif tool_name == "list_evidence":
+            for key in ("offset", "page_size"):
+                value = arguments.get(key)
+                if type(value) is int:
+                    summary[key] = value
+
+        elif tool_name == "list_repository_files":
+            path_value = arguments.get("relative_path", ".")
+            if isinstance(path_value, str):
+                normalized = redact_sensitive_text(path_value).strip().replace("\\", "/")
+                if (
+                    normalized
+                    and len(normalized) <= 180
+                    and not PurePosixPath(normalized).is_absolute()
+                    and not re.match(r"^[A-Za-z]:/", normalized)
+                    and ".." not in PurePosixPath(normalized).parts
+                ):
+                    summary["relative_path"] = normalized
+                else:
+                    summary["relative_path"] = "provided_but_redacted_or_outside_relative_scope"
+            summary["relative_path"] = summary.get("relative_path", ".")
+            summary["offset"] = arguments.get("offset", 0)
+            summary["page_size"] = arguments.get("page_size", 200)
+
+        elif tool_name == "inspect_file":
+            path_value = arguments.get("file_path", arguments.get("path"))
+            if isinstance(path_value, str):
+                normalized = redact_sensitive_text(path_value).strip().replace("\\", "/")
+                if (
+                    normalized
+                    and len(normalized) <= 180
+                    and not PurePosixPath(normalized).is_absolute()
+                    and not re.match(r"^[A-Za-z]:/", normalized)
+                    and ".." not in PurePosixPath(normalized).parts
+                ):
+                    summary["file_path"] = normalized
+                else:
+                    summary["file_path"] = "provided_but_redacted_or_outside_relative_scope"
+            summary["start_line"] = arguments.get("start_line", 1)
+            summary["max_lines"] = arguments.get("max_lines", 250)
+
+        elif tool_name == "search_repository":
+            query = arguments.get("query")
+            if isinstance(query, str):
+                summary["query_length"] = len(query)
+                summary["query_fingerprint"] = hashlib.sha256(
+                    query.encode("utf-8", errors="replace")
+                ).hexdigest()[:12]
+            for key in ("relative_path", "offset", "page_size"):
+                value = arguments.get(key)
+                if key in {"offset", "page_size"} and type(value) is int:
+                    summary[key] = value
+                elif key == "relative_path" and isinstance(value, str):
+                    normalized = redact_sensitive_text(value).strip().replace("\\", "/")
+                    if (
+                        normalized
+                        and len(normalized) <= 180
+                        and not PurePosixPath(normalized).is_absolute()
+                        and not re.match(r"^[A-Za-z]:/", normalized)
+                        and ".." not in PurePosixPath(normalized).parts
+                    ):
+                        summary[key] = normalized
+            summary["relative_path"] = summary.get("relative_path", ".")
+            summary["offset"] = arguments.get("offset", 0)
+            summary["page_size"] = arguments.get("page_size", 100)
+
+        return summary
 
     @staticmethod
     def _result_fingerprint(result: dict[str, Any]) -> str:
@@ -437,18 +538,22 @@ class AgentOrchestrator:
                             result = {
                                 "tool_call_id": tool_call.id,
                                 "tool_name": tool_call.name,
-                                "status": "rejected",
+                                "status": "no_progress",
+                                "no_progress_detected": True,
                                 "output": None,
                                 "error": {
                                     "type": "NoProgressDetected",
+                                    "code": "repeated_cached_request",
+                                    "category": "orchestration_guard",
                                     "message": (
-                                        "This exact read-only request and its result "
-                                        "have already been returned. Use that evidence "
-                                        "or make a materially different request."
+                                        "The same successful read-only request and its "
+                                        "cached result have already been returned. Use "
+                                        "the existing evidence or make a materially "
+                                        "different request."
                                     ),
                                 },
                             }
-                            state.tool_rejections += 1
+                            state.tool_no_progress_guard_events += 1
                         else:
                             result = copy.deepcopy(
                                 successful_result_cache[signature]
@@ -468,6 +573,9 @@ class AgentOrchestrator:
                             tool_result = self.executor.execute(tool_call)
                             state.tool_executions += 1
                             result = tool_result.to_dict()
+                            result["request_summary"] = self._safe_request_summary(
+                                tool_call.name, tool_call.arguments
+                            )
                         except Exception as exc:
                             state.tool_executions += 1
                             result = {
@@ -477,8 +585,13 @@ class AgentOrchestrator:
                                 "output": None,
                                 "error": {
                                     "type": type(exc).__name__,
-                                    "message": str(exc),
+                                    "code": "orchestrator_tool_dispatch_error",
+                                    "category": "orchestration_runtime",
+                                    "message": "Tool dispatch failed unexpectedly. Check the sanitized diagnostic event.",
                                 },
+                                "request_summary": self._safe_request_summary(
+                                    tool_call.name, tool_call.arguments
+                                ),
                             }
 
                         status = result.get("status")
@@ -491,7 +604,9 @@ class AgentOrchestrator:
                         previous_fingerprint = last_result_fingerprints.get(signature)
                         if previous_fingerprint == fingerprint:
                             state.no_progress_events += 1
+                            state.tool_no_progress_guard_events += 1
                             turn_detected_repeated_result = True
+                            result["no_progress_detected"] = True
                         else:
                             turn_added_new_evidence = True
                         last_result_fingerprints[signature] = fingerprint
@@ -510,6 +625,11 @@ class AgentOrchestrator:
                             result, raw_characters = self._store_and_prepare_result(
                                 result, tool_call
                             )
+
+                    if "request_summary" not in result:
+                        result["request_summary"] = self._safe_request_summary(
+                            tool_call.name, tool_call.arguments
+                        )
 
                     state.tool_result_characters += raw_characters or len(
                         json.dumps(result, ensure_ascii=False, default=str)

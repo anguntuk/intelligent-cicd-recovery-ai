@@ -25,6 +25,7 @@ class AgentState:
     tool_cache_hits: int = 0
     tool_failures: int = 0
     tool_rejections: int = 0
+    tool_no_progress_guard_events: int = 0
     no_progress_events: int = 0
     provider_request_attempts: int = 0
     provider_size_errors: int = 0

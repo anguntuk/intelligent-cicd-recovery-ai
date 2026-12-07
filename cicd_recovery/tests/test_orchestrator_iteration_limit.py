@@ -148,8 +148,12 @@ def test_repeated_identical_cached_request_triggers_final_answer_without_more_to
     assert tool.calls == 1
     assert result.tool_cache_hits == 1
     assert result.no_progress_events == 1
+    assert result.tool_no_progress_guard_events == 1
+    assert result.tool_rejections == 0
     assert result.finalization_reason is not None
+    assert no_progress_payload["status"] == "no_progress"
     assert no_progress_payload["error"]["type"] == "NoProgressDetected"
+    assert no_progress_payload["error"]["category"] == "orchestration_guard"
     assert provider.last_tools == []
     assert "diagnosis" in result.final_answer
 
