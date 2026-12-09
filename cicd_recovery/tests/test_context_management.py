@@ -130,6 +130,9 @@ def test_context_manager_only_compacts_recognized_size_errors():
     assert not ConversationContextManager.is_context_size_error(
         RuntimeError("429 Too Many Requests: tokens per minute exceeded")
     )
+    assert not ConversationContextManager.is_context_size_error(
+        RuntimeError("TPM limit reached: Limit 8000, Used 7804, Requested 4478")
+    )
 
 
 def test_evidence_store_rejects_invalid_pagination():

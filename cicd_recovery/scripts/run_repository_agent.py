@@ -12,8 +12,8 @@ from agent_framework.core.evidence_store import EvidenceStore
 from agent_framework.core.models import AgentMessage, MessageRole
 from agent_framework.core.orchestrator import AgentOrchestrator
 from agent_framework.core.state import AgentState
-from agent_framework.providers.registry import build_default_provider_registry
-from agent_framework.providers.resilience import ResilientLLMProvider, RetryPolicy
+from agent_framework.providers.groq_provider import GroqProvider
+from agent_framework.providers.resilience import ResilientLLMProvider
 from agent_framework.safety.policy import SafetyPolicy
 from agent_framework.tools.evidence_tools import GetEvidenceTool, ListEvidenceTool
 from agent_framework.tools.executor import ToolExecutor
@@ -151,15 +151,13 @@ def main() -> int:
     repo_root = Path(_required_env("AGENT_REPO_ROOT")).resolve()
     failure_context = Path(_required_env("AGENT_FAILURE_CONTEXT")).resolve()
     output_dir = Path(os.environ.get("AGENT_OUTPUT_DIR", "agent-investigation")).resolve()
-    provider_name = os.environ.get("AGENT_PROVIDER", "groq").strip().casefold()
     model = (
         os.environ.get("AGENT_MODEL", "").strip()
         or os.environ.get("GROQ_MODEL", "").strip()
     )
     if not model:
         raise ValueError("Set AGENT_MODEL (or GROQ_MODEL for backward compatibility)")
-    if provider_name == "groq":
-        _required_env("GROQ_API_KEY")  # Groq SDK reads this value from the environment.
+    api_key = _required_env("GROQ_API_KEY")
 
     if not repo_root.is_dir():
         raise ValueError(f"Repository directory does not exist: {repo_root}")
@@ -200,12 +198,8 @@ def main() -> int:
         policy=SafetyPolicy(),
     )
 
-    provider_registry = build_default_provider_registry()
-    adapter = provider_registry.create(provider_name, model=model)
-    provider = ResilientLLMProvider(
-        adapter,
-        retry_policy=RetryPolicy.from_environment(),
-    )
+    adapter = GroqProvider(model=model, api_key=api_key)
+    provider = ResilientLLMProvider(adapter)
     inline_result_chars = int(
         os.environ.get("AGENT_INLINE_TOOL_RESULT_CHARS", "6000")
     )
@@ -325,19 +319,11 @@ are advisory only; no remediation or repository write action is authorized. """
         "provider_context_window_errors": state.provider_context_window_errors,
         "provider_unavailable_errors": state.provider_unavailable_errors,
         "provider_authentication_errors": state.provider_authentication_errors,
-        "provider_size_errors": state.provider_size_errors,
-        "provider_tpm_limit": state.provider_tpm_limit,
-        "last_requested_tokens": state.last_requested_tokens,
         "context_compactions": state.context_compactions,
         "context_compaction_strength": state.context_compaction_strength,
         "last_prompt_characters": state.last_prompt_characters,
         "last_tool_schema_characters": state.last_tool_schema_characters,
         "last_request_characters": state.last_request_characters,
-        "estimated_message_tokens": state.estimated_message_tokens,
-        "estimated_tool_schema_tokens": state.estimated_tool_schema_tokens,
-        "estimated_input_tokens": state.estimated_input_tokens,
-        "token_estimation_method": state.token_estimation_method,
-        "tool_schema_profile": state.tool_schema_profile,
         "last_finish_reason": state.last_finish_reason,
         "last_response_content_characters": state.last_response_content_characters,
         "last_response_reasoning_characters": state.last_response_reasoning_characters,
@@ -408,15 +394,10 @@ are advisory only; no remediation or repository write action is authorized. """
         f"- Provider context-window errors: `{state.provider_context_window_errors}`",
         f"- Provider unavailable errors: `{state.provider_unavailable_errors}`",
         f"- Provider authentication errors: `{state.provider_authentication_errors}`",
-        f"- Provider size/TPM errors: `{state.provider_size_errors}`",
-        f"- Last TPM limit/requested: `{state.provider_tpm_limit}` / `{state.last_requested_tokens}`",
         f"- Context compactions: `{state.context_compactions}`",
         f"- Last prompt characters (messages only): `{state.last_prompt_characters}`",
         f"- Last tool-schema characters: `{state.last_tool_schema_characters}`",
         f"- Last estimated request characters: `{state.last_request_characters}`",
-        f"- Estimated message/tool/input tokens (observability only): `{state.estimated_message_tokens}` / `{state.estimated_tool_schema_tokens}` / `{state.estimated_input_tokens}`",
-        f"- Token estimation method: `{state.token_estimation_method or 'not reported'}`",
-        f"- Tool schema profile: `{state.tool_schema_profile or 'not reported'}`",
         f"- Last model finish reason: `{state.last_finish_reason or 'not reported'}`",
         f"- Last response content characters: `{state.last_response_content_characters}`",
         f"- Last response reasoning characters (not retained): `{state.last_response_reasoning_characters}`",

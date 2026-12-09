@@ -19,7 +19,6 @@ from agent_framework.providers.errors import (
     ProviderError,
     ProviderErrorCategory,
 )
-from agent_framework.observability.token_usage import TokenEstimator
 from agent_framework.tools.profiles import ToolProfileSelector
 from agent_framework.tools.executor import ToolExecutor
 from agent_framework.tools.executor import safe_request_summary
@@ -46,7 +45,6 @@ class AgentOrchestrator:
         evidence_store: EvidenceStore | None = None,
         context_manager: ConversationContextManager | None = None,
         inline_result_chars: int = INLINE_RESULT_CHARS,
-        token_estimator: TokenEstimator | None = None,
         tool_profile_selector: ToolProfileSelector | None = None,
     ):
         if type(inline_result_chars) is not int or inline_result_chars < 500:
@@ -59,8 +57,6 @@ class AgentOrchestrator:
             self.evidence_store
         )
         self.inline_result_chars = inline_result_chars
-        # Token estimates are observability only; they never limit or alter a request.
-        self.token_estimator = token_estimator or TokenEstimator()
         self.tool_profile_selector = tool_profile_selector or ToolProfileSelector()
         self._evidence_tools_enabled = False
 
@@ -214,19 +210,6 @@ class AgentOrchestrator:
             }
         return ConversationContextManager.is_context_size_error(exc)
 
-    def _record_request_estimates(self, state: AgentState, messages, tools) -> None:
-        """Record approximate request size for diagnostics only; never enforce it."""
-        message_tokens, tool_tokens, method = self.token_estimator.estimate(
-            messages, tools, provider=self.provider
-        )
-        state.estimated_message_tokens = message_tokens
-        state.estimated_tool_schema_tokens = tool_tokens
-        state.estimated_input_tokens = message_tokens + tool_tokens
-        state.token_estimation_method = method
-        state.tool_schema_profile = getattr(
-            self, "_current_tool_profile", "unknown"
-        )
-
     def _generate_with_adaptive_context(
         self,
         state: AgentState,
@@ -256,7 +239,6 @@ class AgentOrchestrator:
             else:
                 messages = self._provider_messages(state)
 
-            self._record_request_estimates(state, messages, tools)
             state.provider_request_attempts += 1
             state.last_prompt_characters = (
                 self.context_manager.estimate_message_chars(messages)
@@ -265,7 +247,6 @@ class AgentOrchestrator:
             state.last_request_characters = (
                 state.last_prompt_characters + state.last_tool_schema_characters
             )
-            state.tool_schema_profile = getattr(self, "_current_tool_profile", "finalization" if finalization else "unknown")
             try:
                 response = self.provider.generate_response(
                     messages=messages,
@@ -298,15 +279,10 @@ class AgentOrchestrator:
                         state.last_provider_error_category = "provider_error"
                     raise
 
-                state.provider_size_errors += 1
                 state.last_provider_error_category = (
                     exc.category.value if isinstance(exc, ProviderError)
-                    else "request_size_or_tpm"
+                    else "request_size"
                 )
-
-                if isinstance(exc, ProviderError):
-                    state.provider_tpm_limit = exc.limit
-                    state.last_requested_tokens = exc.requested
 
                 old_size = self._request_characters(messages, tools)
                 # Compact one level at a time only after an actual provider/model
@@ -598,9 +574,8 @@ class AgentOrchestrator:
                     last_final_part = content
 
                 if response.finish_reason == FinishReason.LENGTH:
-                    # The per-response generation allowance is not an overall
-                    # diagnosis-length limit. Continue the final report in a
-                    # subsequent request with tools disabled.
+                    # Continue a response when the provider reports that this
+                    # individual completion ended at its native output boundary.
                     state.add_message(
                         AgentMessage(
                             role=MessageRole.USER,

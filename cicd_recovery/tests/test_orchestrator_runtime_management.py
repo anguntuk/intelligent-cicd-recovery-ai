@@ -94,7 +94,7 @@ def test_evidence_tool_schemas_are_added_only_after_a_large_result():
     assert "list_evidence" in second_names
 
 
-def test_token_estimates_are_observability_only_and_do_not_preflight_compact():
+def test_full_context_is_sent_without_token_estimation_or_preflight_compaction():
     registry = ToolRegistry()
     provider = CapturingProvider([
         AgentResponse(
@@ -113,13 +113,11 @@ def test_token_estimates_are_observability_only_and_do_not_preflight_compact():
 
     assert result.status == AgentStatus.COMPLETED
     assert result.context_compactions == 0
-    assert result.estimated_input_tokens > 0
-    assert result.token_estimation_method
     sent_messages = provider.calls[0][0]
     assert original_text in sent_messages[1].content
 
 
-def test_large_prompt_is_not_rejected_by_an_application_token_budget():
+def test_large_prompt_is_sent_without_an_application_token_budget():
     registry = ToolRegistry()
     provider = CapturingProvider([
         AgentResponse(

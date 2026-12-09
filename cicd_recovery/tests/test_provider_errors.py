@@ -11,7 +11,7 @@ class FakeHTTPError(RuntimeError):
         self.response = type("Response", (), {"status_code": status_code, "headers": headers or {}})()
 
 
-def test_normalizes_tpm_rate_limit_and_retry_after_from_provider_message():
+def test_normalizes_tpm_capacity_exhaustion_without_retrying():
     error = normalize_provider_exception(
         FakeHTTPError(
             429,
@@ -21,7 +21,7 @@ def test_normalizes_tpm_rate_limit_and_retry_after_from_provider_message():
     )
 
     assert error.category == ProviderErrorCategory.RATE_LIMIT
-    assert error.retryable is True
+    assert error.retryable is False
     assert error.limit_kind == "tpm"
     assert error.limit == 8000
     assert error.used == 4197
@@ -72,3 +72,17 @@ def test_retry_after_header_is_read():
         provider="example",
     )
     assert error.retry_after_seconds == 1.25
+
+
+def test_request_rate_limit_remains_retryable():
+    error = normalize_provider_exception(
+        FakeHTTPError(
+            429,
+            "Too many requests. Please try again in 500ms.",
+        ),
+        provider="example",
+    )
+    assert error.category == ProviderErrorCategory.RATE_LIMIT
+    assert error.limit_kind == "request"
+    assert error.retryable is True
+    assert error.retry_after_seconds == 0.5

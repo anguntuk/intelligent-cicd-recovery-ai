@@ -23,15 +23,15 @@ class ConversationContextManager:
     def is_context_size_error(exc: Exception) -> bool:
         text = str(exc).casefold()
         status_code = getattr(exc, "status_code", None)
-        # A 429 is a rate-limit response, not evidence that this prompt body
-        # is intrinsically too large. Do not compact the investigation to
-        # disguise a temporary or organization-level rate limit.
+        # Rate limits (including TPM exhaustion) are provider capacity errors,
+        # not oversized prompt errors. Preserve the provider's exact reason.
         if (
             status_code == 429
             or "429 too many requests" in text
             or "tokens per minute" in text
-            or " token per minute" in text
-            or " tpm" in text
+            or "token per minute" in text
+            or "tpm" in text
+            or "rate limit" in text
         ):
             return False
         return (
@@ -39,7 +39,8 @@ class ConversationContextManager:
             or "request body too large" in text
             or "context_length_exceeded" in text
             or "maximum context length" in text
-            or (status_code == 413 and "token" in text)
+            or "context window exceeded" in text
+            or status_code == 413
         )
 
     @staticmethod

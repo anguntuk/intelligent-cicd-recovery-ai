@@ -29,12 +29,47 @@ def response(text="ok"):
     )
 
 
-def test_retries_tpm_error_after_provider_suggested_delay():
+def test_reports_tpm_capacity_exhaustion_without_retrying():
     class TPMError(RuntimeError):
         status_code = 429
 
     provider = SequenceProvider([
-        TPMError("Rate limit reached on tokens per minute. Please try again in 502ms"),
+        TPMError(
+            "Rate limit reached on tokens per minute (TPM): "
+            "Limit 8000, Used 7804, Requested 4478. Please try again in 32s"
+        ),
+        response("must not be called"),
+    ])
+    delays = []
+    resilient = ResilientLLMProvider(
+        provider,
+        RetryPolicy(max_retries=5, base_delay_seconds=0.5, jitter_fraction=0),
+        sleeper=delays.append,
+    )
+
+    with pytest.raises(ProviderError) as raised:
+        resilient.generate_response([
+            AgentMessage(role=MessageRole.USER, content="hello")
+        ])
+
+    assert raised.value.category == ProviderErrorCategory.RATE_LIMIT
+    assert raised.value.limit_kind == "tpm"
+    assert raised.value.limit == 8000
+    assert raised.value.used == 7804
+    assert raised.value.requested == 4478
+    assert "tokens per minute" in str(raised.value).casefold()
+    assert delays == []
+    assert resilient.last_call_metrics["transport_attempts"] == 1
+    assert resilient.last_call_metrics["retries"] == 0
+    assert resilient.last_call_metrics["rate_limit_errors"] == 1
+
+
+def test_request_rate_limit_can_retry_when_provider_supplies_retry_after():
+    class RequestRateLimit(RuntimeError):
+        status_code = 429
+
+    provider = SequenceProvider([
+        RequestRateLimit("Rate limit reached for requests. Please try again in 502ms"),
         response("recovered"),
     ])
     delays = []
@@ -44,13 +79,14 @@ def test_retries_tpm_error_after_provider_suggested_delay():
         sleeper=delays.append,
     )
 
-    result = resilient.generate_response([AgentMessage(role=MessageRole.USER, content="hello")])
+    result = resilient.generate_response([
+        AgentMessage(role=MessageRole.USER, content="hello")
+    ])
 
     assert result.message.content == "recovered"
     assert delays == [0.502]
     assert resilient.last_call_metrics["transport_attempts"] == 2
     assert resilient.last_call_metrics["retries"] == 1
-    assert resilient.last_call_metrics["rate_limit_errors"] == 1
 
 
 def test_does_not_retry_quota_exhaustion():

@@ -159,8 +159,18 @@ class ResilientLLMProvider(LLMProvider):
                     self.metrics.authentication_errors += 1
 
                 retry_number = call_attempts
+                # Do not work around exhausted token capacity or account quota.
+                # Report the provider's own reason. Request-rate limits (RPM),
+                # network errors, timeouts and temporary outages may still use
+                # the small transport retry policy.
+                token_capacity_exhausted = (
+                    error.category.value == "rate_limit" and error.limit_kind == "tpm"
+                )
+                quota_exhausted = error.category.value == "quota_exhausted"
                 can_retry = (
                     error.retryable
+                    and not token_capacity_exhausted
+                    and not quota_exhausted
                     and retry_number <= self.retry_policy.max_retries
                 )
                 delay = (

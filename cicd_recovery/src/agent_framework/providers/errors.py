@@ -189,8 +189,10 @@ def normalize_provider_exception(
         or status == 429
     ):
         category = ProviderErrorCategory.RATE_LIMIT
-        retryable = True
         limit_kind = "tpm" if ("tokens per minute" in folded or re.search(r"\btpm\b", folded)) else "request"
+        # TPM exhaustion is reported to the caller as-is. Request-rate limits
+        # may use a provider-supplied Retry-After through the simple transport wrapper.
+        retryable = limit_kind != "tpm"
     elif (
         "context_length_exceeded" in folded
         or "maximum context length" in folded
