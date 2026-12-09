@@ -26,11 +26,16 @@ class ConversationContextManager:
         # A 429 is a rate-limit response, not evidence that this prompt body
         # is intrinsically too large. Do not compact the investigation to
         # disguise a temporary or organization-level rate limit.
-        if status_code == 429 or "429 too many requests" in text:
+        if (
+            status_code == 429
+            or "429 too many requests" in text
+            or "tokens per minute" in text
+            or " token per minute" in text
+            or " tpm" in text
+        ):
             return False
         return (
-            "tokens per minute" in text
-            or "request too large" in text
+            "request too large" in text
             or "request body too large" in text
             or "context_length_exceeded" in text
             or "maximum context length" in text
@@ -245,7 +250,7 @@ class ConversationContextManager:
         return self.finalization_messages(
             messages,
             reason="Continue the final investigation report.",
-            strength=max(2, strength),
+            strength=max(0, strength),
             continuation_text=continuation_text,
         )
 
@@ -273,16 +278,31 @@ class ConversationContextManager:
         messages: Iterable[AgentMessage],
         strength: int,
     ) -> str:
-        """Build a compact, self-contained evidence pack for a text-only finalizer.
+        """Build a self-contained evidence pack for a text-only finalizer.
 
-        The finalizer must not need to call a repository/evidence function. Full
-        evidence remains in the EvidenceStore; this method selects summaries and
-        excerpts to put directly into the final model request.
+        A normal finalization (strength 0) includes the complete in-memory
+        evidence records. It does not apply an application-defined character or
+        token budget. A compact representation is used only after the provider
+        has explicitly rejected a request for its native context/request-size
+        constraint. The original records remain intact in EvidenceStore.
         """
         records = [
             record for record in self.evidence_store.iter_records()
             if record.source != "initial_failure_context"
         ]
+
+        if strength <= 0:
+            sections = []
+            for record in records:
+                sections.append(
+                    f"{record.evidence_id} — "
+                    f"{self._finalization_source_label(record.source)}\n"
+                    f"{record.serialized_content}"
+                )
+            # get_evidence pages are slices of records already included above.
+            # Do not append them again: the complete parent record is present,
+            # so duplicating page excerpts would spend tokens without adding evidence.
+            return "\n\n".join(sections) or "No repository evidence was successfully collected."
         summary_budget = max(1000, 2400 - max(0, strength - 2) * 400)
         summary_lines = []
         summary_used = 0
@@ -378,7 +398,7 @@ class ConversationContextManager:
         messages: Iterable[AgentMessage],
         *,
         reason: str | None = None,
-        strength: int = 2,
+        strength: int = 0,
         retry_note: str | None = None,
         continuation_text: str | None = None,
     ) -> list[AgentMessage]:
@@ -395,9 +415,15 @@ class ConversationContextManager:
             None,
         )
         initial_context = (initial_user.content or "") if initial_user else ""
-        initial_limit = max(2200, 4000 - max(0, strength - 2) * 400)
-        if len(initial_context) > initial_limit:
-            initial_context = initial_context[:initial_limit] + "\n[Initial incident context shortened for finalization.]"
+        # Preserve the complete incident context for the normal finalization.
+        # Only a provider-rejected context-size request may activate compaction.
+        if strength > 0:
+            initial_limit = max(2200, 4000 - max(0, strength - 2) * 400)
+            if len(initial_context) > initial_limit:
+                initial_context = (
+                    initial_context[:initial_limit]
+                    + "\n[Initial incident context shortened after provider context rejection.]"
+                )
 
         system_prompt = (
             "You are the final report writer for a read-only CI/CD investigation. "
@@ -422,7 +448,7 @@ class ConversationContextManager:
         if continuation_text:
             user_sections.append(
                 "ALREADY GENERATED REPORT TEXT\n"
-                + continuation_text[-2200:]
+                + continuation_text
                 + "\nContinue the report without repeating this text."
             )
         user_sections.append(
@@ -440,7 +466,7 @@ class ConversationContextManager:
         reason: str,
     ) -> str:
         """Return an honest evidence inventory if the model cannot finalize."""
-        evidence = self._finalization_evidence_block(messages, strength=4)
+        evidence = self._finalization_evidence_block(messages, strength=0)
         return (
             "## Investigation finalization unavailable\n\n"
             "The repository investigation collected evidence, but the model did not "

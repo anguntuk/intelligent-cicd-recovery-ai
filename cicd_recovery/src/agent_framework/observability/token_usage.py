@@ -1,4 +1,4 @@
-"""Token estimation with provider tokenizer support and a conservative fallback."""
+"""Estimate token usage for telemetry only; never enforce a token budget."""
 
 from __future__ import annotations
 
@@ -11,11 +11,12 @@ from agent_framework.core.models import AgentMessage, ToolDefinition
 
 
 class TokenEstimator:
-    """Estimate serialized request tokens without binding to one model vendor.
+    """Estimate request size for observability only.
 
-    If an adapter exposes ``count_tokens(text)``, that tokenizer is used.
-    Otherwise, a configurable character heuristic is returned explicitly as an
-    estimate, never presented as provider-reported usage.
+    Estimates are diagnostic metadata. They are never used to reject, truncate,
+    compact, or reduce a model request. If a provider exposes ``count_tokens``,
+    its tokenizer is used; otherwise an explicitly approximate character
+    heuristic is reported.
     """
 
     def __init__(self, chars_per_token: float = 4.0) -> None:

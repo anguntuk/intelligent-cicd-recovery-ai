@@ -85,16 +85,24 @@ def test_does_not_retry_invalid_request_or_request_size_errors():
     assert raised.value.category == ProviderErrorCategory.REQUEST_TOO_LARGE
 
 
-def test_retry_policy_respects_max_delay_instead_of_retrying_early():
+def test_provider_retry_after_is_respected_even_when_above_fallback_backoff_cap():
     class DelayedRateLimit(RuntimeError):
         status_code = 429
 
-    provider = SequenceProvider([DelayedRateLimit("Rate limit; retry after 120 seconds")])
+    provider = SequenceProvider([
+        DelayedRateLimit("Rate limit; retry after 120 seconds"),
+        response("recovered after provider window reset"),
+    ])
+    delays = []
     resilient = ResilientLLMProvider(
         provider,
         RetryPolicy(max_retries=3, max_delay_seconds=10),
-        sleeper=lambda _: pytest.fail("must not retry before provider reset time"),
+        sleeper=delays.append,
     )
-    with pytest.raises(ProviderError):
-        resilient.generate_response([AgentMessage(role=MessageRole.USER, content="hello")])
-    assert resilient.last_call_metrics["transport_attempts"] == 1
+
+    result = resilient.generate_response([
+        AgentMessage(role=MessageRole.USER, content="hello")
+    ])
+    assert result.message.content == "recovered after provider window reset"
+    assert delays == [120.0]
+    assert resilient.last_call_metrics["retries"] == 1

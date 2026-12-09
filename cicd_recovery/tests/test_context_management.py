@@ -118,8 +118,8 @@ def test_context_compaction_preserves_initial_context_and_evidence_reference():
 
 
 def test_context_manager_only_compacts_recognized_size_errors():
-    assert ConversationContextManager.is_context_size_error(
-        RuntimeError("Request too large: tokens per minute (TPM): Limit 8000, Requested 8657")
+    assert not ConversationContextManager.is_context_size_error(
+        RuntimeError("Request too large for model on tokens per minute (TPM): Limit 8000, Requested 8657")
     )
     assert ConversationContextManager.is_context_size_error(
         RuntimeError("413 Request Entity Too Large: request body too large")
@@ -139,18 +139,6 @@ def test_evidence_store_rejects_invalid_pagination():
         store.get_page(evidence_id, start_line=0)
     with pytest.raises(ValueError):
         store.list_page(offset=-1)
-
-
-def test_groq_completion_allowance_can_be_configured(monkeypatch):
-    from agent_framework.providers.groq_provider import GroqProvider
-
-    monkeypatch.setenv("GROQ_MAX_COMPLETION_TOKENS", "3072")
-    provider = GroqProvider(model="test-model", client=object())
-    assert provider.max_completion_tokens == 3072
-
-    monkeypatch.setenv("GROQ_MAX_COMPLETION_TOKENS", "not-a-number")
-    with pytest.raises(ValueError, match="GROQ_MAX_COMPLETION_TOKENS"):
-        GroqProvider(model="test-model", client=object())
 
 
 def test_evidence_store_paginates_large_nested_text_field():
@@ -260,3 +248,68 @@ def test_context_compaction_retains_retrieved_evidence_content():
     assert "fs.readFileSync" in compacted_text
     assert "EV-000004" in compacted_text
     assert "frontend/scripts/build.js" in compacted_text
+
+
+def test_normal_finalization_preserves_full_initial_context_and_all_evidence():
+    store = EvidenceStore()
+    manager = ConversationContextManager(store)
+    initial_context = "IMPORTANT_INITIAL_FAILURE_DETAIL " * 400
+    first_id = store.add(
+        "inspect_file",
+        {"file_path": "src/build.py", "contents": "FIRST_EVIDENCE " * 800},
+    )
+    second_id = store.add(
+        "search_repository",
+        {"query": "runtime-config.json", "matches": ["SECOND_EVIDENCE"]},
+    )
+    messages = [
+        AgentMessage(role=MessageRole.SYSTEM, content="Investigator system prompt."),
+        AgentMessage(role=MessageRole.USER, content=initial_context),
+    ]
+
+    final_messages = manager.finalization_messages(messages)
+    final_prompt = final_messages[1].content
+
+    assert initial_context in final_prompt
+    assert first_id in final_prompt
+    assert second_id in final_prompt
+    assert "FIRST_EVIDENCE " * 20 in final_prompt
+    assert "SECOND_EVIDENCE" in final_prompt
+    assert "shortened for finalization" not in final_prompt
+
+
+def test_normal_finalization_does_not_apply_fixed_evidence_excerpt_limit():
+    store = EvidenceStore()
+    manager = ConversationContextManager(store)
+    long_content = "complete source evidence " * 1200
+    evidence_id = store.add(
+        "inspect_file",
+        {"file_path": "src/build.py", "output": {"contents": long_content}},
+    )
+    messages = [
+        AgentMessage(role=MessageRole.SYSTEM, content="Investigator system prompt."),
+        AgentMessage(role=MessageRole.USER, content="Investigate the build failure."),
+    ]
+
+    final_messages = manager.finalization_messages(messages)
+    final_prompt = final_messages[1].content
+
+    assert evidence_id in final_prompt
+    assert long_content in final_prompt
+
+
+def test_final_report_continuation_context_is_not_clipped():
+    store = EvidenceStore()
+    manager = ConversationContextManager(store)
+    continuation = "FULL_PREVIOUS_REPORT_SECTION " * 500
+    messages = [
+        AgentMessage(role=MessageRole.SYSTEM, content="System"),
+        AgentMessage(role=MessageRole.USER, content="Investigate failure"),
+    ]
+
+    final_messages = manager.finalization_messages(
+        messages,
+        continuation_text=continuation,
+    )
+
+    assert continuation in final_messages[1].content

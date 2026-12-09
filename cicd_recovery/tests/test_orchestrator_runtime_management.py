@@ -12,7 +12,6 @@ from agent_framework.safety.policy import SafetyPolicy, ToolAccessLevel
 from agent_framework.tools.base import BaseTool
 from agent_framework.tools.executor import ToolExecutor
 from agent_framework.tools.registry import ToolRegistry
-from agent_framework.token_management.budget import TokenBudgetManager
 
 
 class StaticTool(BaseTool):
@@ -36,7 +35,6 @@ class StaticTool(BaseTool):
 class CapturingProvider(LLMProvider):
     provider_name = "test"
     model = "test-model"
-    max_completion_tokens = 256
 
     def __init__(self, responses, context_window_tokens=None):
         self.responses = list(responses)
@@ -96,7 +94,7 @@ def test_evidence_tool_schemas_are_added_only_after_a_large_result():
     assert "list_evidence" in second_names
 
 
-def test_token_budget_preflight_compacts_before_provider_request():
+def test_token_estimates_are_observability_only_and_do_not_preflight_compact():
     registry = ToolRegistry()
     provider = CapturingProvider([
         AgentResponse(
@@ -105,31 +103,23 @@ def test_token_budget_preflight_compacts_before_provider_request():
         ),
     ], context_window_tokens=1200)
     executor = ToolExecutor(registry, SafetyPolicy())
-    budget = TokenBudgetManager(
-        context_window_tokens=1200,
-        output_reserve_tokens=200,
-        safety_margin_tokens=100,
-        target_utilization=1.0,
-    )
+    original_text = "Detailed CI log and context. " * 1200
     state = AgentState(messages=[
         AgentMessage(role=MessageRole.SYSTEM, content="System guidance."),
-        AgentMessage(role=MessageRole.USER, content="Detailed CI log and context. " * 1200),
+        AgentMessage(role=MessageRole.USER, content=original_text),
     ])
 
-    result = AgentOrchestrator(
-        provider,
-        executor,
-        token_budget_manager=budget,
-    ).run(state)
+    result = AgentOrchestrator(provider, executor).run(state)
 
     assert result.status == AgentStatus.COMPLETED
-    assert result.context_compactions >= 1
-    assert result.configured_context_window_tokens == 1200
-    assert result.estimated_input_tokens <= 900
-    assert result.token_estimation_method.startswith("character_heuristic_")
+    assert result.context_compactions == 0
+    assert result.estimated_input_tokens > 0
+    assert result.token_estimation_method
+    sent_messages = provider.calls[0][0]
+    assert original_text in sent_messages[1].content
 
 
-def test_context_budget_is_optional_when_provider_does_not_publish_window():
+def test_large_prompt_is_not_rejected_by_an_application_token_budget():
     registry = ToolRegistry()
     provider = CapturingProvider([
         AgentResponse(
@@ -140,12 +130,9 @@ def test_context_budget_is_optional_when_provider_does_not_publish_window():
     state = AgentState(messages=[
         AgentMessage(role=MessageRole.USER, content="A" * 30000),
     ])
-    result = AgentOrchestrator(
-        provider,
-        ToolExecutor(registry, SafetyPolicy()),
-    ).run(state)
+
+    result = AgentOrchestrator(provider, ToolExecutor(registry, SafetyPolicy())).run(state)
 
     assert result.status == AgentStatus.COMPLETED
-    assert result.configured_context_window_tokens is None
     assert result.context_compactions == 0
-    assert result.estimated_input_tokens > 0
+    assert len(provider.calls[0][0][0].content) == 30000

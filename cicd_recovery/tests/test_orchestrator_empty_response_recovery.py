@@ -11,13 +11,6 @@ from agent_framework.tools.registry import ToolRegistry
 class EmptyThenFinalProvider:
     def __init__(self):
         self.calls = []
-        self.max_completion_tokens = 4096
-        self.restored = 0
-
-    def restore_completion_budget(self):
-        self.restored += 1
-        self.max_completion_tokens = 4096
-        return self.max_completion_tokens
 
     def generate_response(self, messages, tools=None):
         self.calls.append((messages, tools))
@@ -39,7 +32,7 @@ class EmptyThenFinalProvider:
         )
 
 
-def test_empty_length_response_retries_with_restored_completion_budget():
+def test_empty_length_response_retries_without_application_completion_budget():
     provider = EmptyThenFinalProvider()
     executor = ToolExecutor(registry=ToolRegistry(), policy=SafetyPolicy())
     state = AgentState(messages=[
@@ -55,7 +48,6 @@ def test_empty_length_response_retries_with_restored_completion_budget():
     assert result.empty_response_retries == 1
     assert result.last_finish_reason == "stop"
     assert result.last_response_reasoning_characters == 0
-    assert provider.restored == 1
     assert len(provider.calls) == 2
     assert provider.calls[1][1] == []
 

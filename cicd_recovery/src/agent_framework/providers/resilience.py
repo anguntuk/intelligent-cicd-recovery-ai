@@ -47,8 +47,8 @@ class RetryPolicy:
         random_value: float | None = None,
     ) -> float | None:
         if error.retry_after_seconds is not None:
-            if error.retry_after_seconds > self.max_delay_seconds:
-                return None
+            # Provider-directed retry delays are authoritative. max_delay_seconds
+            # only caps locally calculated fallback backoff, not Retry-After.
             return max(0.0, error.retry_after_seconds)
 
         exponential = min(

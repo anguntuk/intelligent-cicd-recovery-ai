@@ -18,9 +18,8 @@ from agent_framework.providers.base import LLMProvider
 from agent_framework.providers.errors import (
     ProviderError,
     ProviderErrorCategory,
-    ProviderErrorDetails,
 )
-from agent_framework.token_management.budget import TokenBudgetManager
+from agent_framework.observability.token_usage import TokenEstimator
 from agent_framework.tools.profiles import ToolProfileSelector
 from agent_framework.tools.executor import ToolExecutor
 from agent_framework.tools.executor import safe_request_summary
@@ -47,7 +46,7 @@ class AgentOrchestrator:
         evidence_store: EvidenceStore | None = None,
         context_manager: ConversationContextManager | None = None,
         inline_result_chars: int = INLINE_RESULT_CHARS,
-        token_budget_manager: TokenBudgetManager | None = None,
+        token_estimator: TokenEstimator | None = None,
         tool_profile_selector: ToolProfileSelector | None = None,
     ):
         if type(inline_result_chars) is not int or inline_result_chars < 500:
@@ -60,7 +59,8 @@ class AgentOrchestrator:
             self.evidence_store
         )
         self.inline_result_chars = inline_result_chars
-        self.token_budget_manager = token_budget_manager or TokenBudgetManager.from_provider(provider)
+        # Token estimates are observability only; they never limit or alter a request.
+        self.token_estimator = token_estimator or TokenEstimator()
         self.tool_profile_selector = tool_profile_selector or ToolProfileSelector()
         self._evidence_tools_enabled = False
 
@@ -205,83 +205,27 @@ class AgentOrchestrator:
         if category:
             state.last_provider_error_category = str(category)
 
-    def _assess_and_compact_to_budget(
-        self,
-        state: AgentState,
-        messages: list[AgentMessage],
-        tools,
-        *,
-        finalization: bool,
-        continuation_text: str | None,
-        finalization_retry_note: str | None,
-    ) -> list[AgentMessage]:
-        """Preflight a request when its model context window is configured.
-
-        Compaction ends when the request fits or when another compaction makes
-        no measurable reduction. There is no investigation-step/tool-call cap.
-        """
-        current = messages
-        while True:
-            snapshot = self.token_budget_manager.assess(
-                current, tools, provider=self.provider
-            )
-            state.estimated_message_tokens = snapshot.estimated_message_tokens
-            state.estimated_tool_schema_tokens = snapshot.estimated_tool_schema_tokens
-            state.estimated_input_tokens = snapshot.estimated_input_tokens
-            state.estimated_total_reserved_tokens = snapshot.estimated_total_reserved_tokens
-            state.configured_context_window_tokens = snapshot.context_window_tokens
-            state.token_estimation_method = snapshot.estimation_method
-            state.tool_schema_profile = getattr(self, "_current_tool_profile", "unknown")
-            if not snapshot.needs_compaction:
-                return current
-
-            next_strength = max(2, state.context_compaction_strength + 1)
-            if finalization or continuation_text is not None:
-                candidate = self.context_manager.finalization_messages(
-                    state.messages,
-                    reason=state.finalization_reason,
-                    strength=next_strength,
-                    retry_note=finalization_retry_note,
-                    continuation_text=continuation_text,
-                )
-            else:
-                candidate = self.context_manager.compact_messages(
-                    state.messages,
-                    strength=next_strength,
-                )
-            candidate_snapshot = self.token_budget_manager.assess(
-                candidate, tools, provider=self.provider
-            )
-            if candidate_snapshot.estimated_input_tokens >= snapshot.estimated_input_tokens:
-                raise ProviderError(
-                    "The request still exceeds the configured model context window after useful context compaction.",
-                    details=ProviderErrorDetails(
-                        provider=getattr(self.provider, "provider_name", "unknown"),
-                        category=ProviderErrorCategory.CONTEXT_WINDOW_EXCEEDED,
-                        retryable=False,
-                    ),
-                )
-            self._evidence_tools_enabled = True
-            state.context_compaction_strength = next_strength
-            state.context_compactions += 1
-            current = candidate
-
     @staticmethod
     def _is_request_compaction_error(exc: Exception) -> bool:
         if isinstance(exc, ProviderError):
-            if exc.category in {
+            return exc.category in {
                 ProviderErrorCategory.REQUEST_TOO_LARGE,
                 ProviderErrorCategory.CONTEXT_WINDOW_EXCEEDED,
-            }:
-                return True
-            # A token-per-minute limit can sometimes be relieved by removing
-            # redundant prompt/tool-schema content; request-per-minute limits
-            # should instead be handled by the retry policy only.
-            return (
-                exc.category == ProviderErrorCategory.RATE_LIMIT
-                and exc.limit_kind == "tpm"
-            )
+            }
         return ConversationContextManager.is_context_size_error(exc)
+
+    def _record_request_estimates(self, state: AgentState, messages, tools) -> None:
+        """Record approximate request size for diagnostics only; never enforce it."""
+        message_tokens, tool_tokens, method = self.token_estimator.estimate(
+            messages, tools, provider=self.provider
+        )
+        state.estimated_message_tokens = message_tokens
+        state.estimated_tool_schema_tokens = tool_tokens
+        state.estimated_input_tokens = message_tokens + tool_tokens
+        state.token_estimation_method = method
+        state.tool_schema_profile = getattr(
+            self, "_current_tool_profile", "unknown"
+        )
 
     def _generate_with_adaptive_context(
         self,
@@ -292,32 +236,27 @@ class AgentOrchestrator:
         finalization: bool = False,
         finalization_retry_note: str | None = None,
     ):
-        """Retry oversized requests by compacting context, not shrinking the answer.
+        """Send the full prepared request unless the provider reports a real size error.
 
-        A provider request-size rejection is handled by reducing the prompt
-        history first. The configured completion allowance is preserved so the
-        model has enough room to reason and produce a diagnosis.
+        There is no application token budget, output-token ceiling, or estimated
+        request preflight. If the provider/model actually rejects the prompt for
+        request size or context-window capacity, compact redundant conversation
+        history incrementally. The complete sanitized evidence remains in the
+        per-investigation EvidenceStore.
         """
         while True:
             if finalization or continuation_text is not None:
                 messages = self.context_manager.finalization_messages(
                     state.messages,
                     reason=state.finalization_reason,
-                    strength=max(2, state.context_compaction_strength),
+                    strength=max(0, state.context_compaction_strength),
                     retry_note=finalization_retry_note,
                     continuation_text=continuation_text,
                 )
             else:
                 messages = self._provider_messages(state)
 
-            messages = self._assess_and_compact_to_budget(
-                state,
-                messages,
-                tools,
-                finalization=finalization,
-                continuation_text=continuation_text,
-                finalization_retry_note=finalization_retry_note,
-            )
+            self._record_request_estimates(state, messages, tools)
             state.provider_request_attempts += 1
             state.last_prompt_characters = (
                 self.context_manager.estimate_message_chars(messages)
@@ -327,14 +266,6 @@ class AgentOrchestrator:
                 state.last_prompt_characters + state.last_tool_schema_characters
             )
             state.tool_schema_profile = getattr(self, "_current_tool_profile", "finalization" if finalization else "unknown")
-            configured_completion_budget = getattr(
-                self.provider, "max_completion_tokens", None
-            )
-            if configured_completion_budget is not None:
-                state.max_completion_tokens_per_response = int(
-                    configured_completion_budget
-                )
-
             try:
                 response = self.provider.generate_response(
                     messages=messages,
@@ -367,122 +298,53 @@ class AgentOrchestrator:
                         state.last_provider_error_category = "provider_error"
                     raise
 
-                # Keep TPM rate limits distinct from request-size/context-window
-                # errors. A TPM limit can benefit from a smaller prompt, but it
-                # is still a rate-limit event rather than an oversized request.
-                is_normalized_tpm_rate_limit = (
-                    isinstance(exc, ProviderError)
-                    and exc.category == ProviderErrorCategory.RATE_LIMIT
-                    and exc.limit_kind == "tpm"
-                )
-                if not is_normalized_tpm_rate_limit:
-                    state.provider_size_errors += 1
+                state.provider_size_errors += 1
                 state.last_provider_error_category = (
                     exc.category.value if isinstance(exc, ProviderError)
                     else "request_size_or_tpm"
                 )
 
-                # Always initialize the parsed values. Normalized ProviderError
-                # instances carry structured TPM metadata, while raw SDK errors
-                # may need to be parsed by a provider adapter. Previously this
-                # variable was only assigned in the raw-exception branch, then
-                # referenced below for both branches; a normalized TPM error
-                # therefore raised UnboundLocalError and stopped the agent.
-                parsed_tpm: tuple[int, int] | None = None
-                tpm_used: int | None = None
                 if isinstance(exc, ProviderError):
                     state.provider_tpm_limit = exc.limit
                     state.last_requested_tokens = exc.requested
-                    if (
-                        exc.limit_kind == "tpm"
-                        and exc.limit is not None
-                        and exc.requested is not None
-                    ):
-                        parsed_tpm = (exc.limit, exc.requested)
-                        tpm_used = exc.used
-                else:
-                    tpm_parser = getattr(self.provider, "parse_tpm_limit_error", None)
-                    parsed_tpm = tpm_parser(exc) if callable(tpm_parser) else None
-                    if parsed_tpm:
-                        state.provider_tpm_limit, state.last_requested_tokens = parsed_tpm
 
                 old_size = self._request_characters(messages, tools)
-                # A 413 that is only slightly above the TPM request budget still
-                # needs margin. Start at level 2 so the first retry removes both
-                # old activity and excess initial context, rather than doing a
-                # cosmetic level-1 compaction.
+                # Compact one level at a time only after an actual provider/model
+                # size rejection. This avoids imposing a guessed target percentage
+                # or pre-emptively shrinking requests that the provider accepts.
                 next_strength = max(2, state.context_compaction_strength + 1)
                 self._evidence_tools_enabled = True
-                previous_candidate_size: int | None = None
-                best_candidate = None
-                best_strength = None
-                best_size = old_size
-
-                if parsed_tpm and parsed_tpm[1] > 0:
-                    # For providers that report current window usage, compact
-                    # against the remaining allowance, not the total window.
-                    # Raw legacy provider parsers may only return (limit,
-                    # requested), in which case used remains unknown.
-                    available_tokens = max(
-                        0,
-                        parsed_tpm[0] - (tpm_used or 0),
-                    )
-                    target_fraction = max(
-                        0.70,
-                        min(
-                            0.88,
-                            (available_tokens / parsed_tpm[1]) * 0.90,
-                        ),
+                if finalization or continuation_text is not None:
+                    candidate = self.context_manager.finalization_messages(
+                        state.messages,
+                        reason=state.finalization_reason,
+                        strength=next_strength,
+                        retry_note=finalization_retry_note,
+                        continuation_text=continuation_text,
                     )
                 else:
-                    target_fraction = 0.82
-
-                while True:
-                    if finalization or continuation_text is not None:
-                        candidate = self.context_manager.finalization_messages(
-                            state.messages,
-                            reason=state.finalization_reason,
-                            strength=next_strength,
-                            retry_note=finalization_retry_note,
-                            continuation_text=continuation_text,
-                        )
-                    else:
-                        candidate = self.context_manager.compact_messages(
-                            state.messages,
-                            strength=next_strength,
-                        )
-                    candidate_size = self._request_characters(candidate, tools)
-
-                    if candidate_size < best_size:
-                        best_candidate = candidate
-                        best_strength = next_strength
-                        best_size = candidate_size
-
-                    if candidate_size <= old_size * target_fraction:
-                        break
-                    if previous_candidate_size == candidate_size:
-                        break
-                    previous_candidate_size = candidate_size
-                    next_strength += 1
-
-                if best_candidate is None:
+                    candidate = self.context_manager.compact_messages(
+                        state.messages,
+                        strength=next_strength,
+                    )
+                candidate_size = self._request_characters(candidate, tools)
+                if candidate_size >= old_size:
                     raise RuntimeError(
-                        "The provider rejected the request size, but the conversation "
-                        "could not be compacted further while preserving evidence "
-                        "references. Reduce redundant tool output or review the "
-                        "provider's request limit. Original error: "
-                        f"{type(exc).__name__}: {exc}"
+                        "The provider/model rejected the request size, but the context "
+                        "manager could not reduce redundant conversation history further. "
+                        "The complete evidence remains in the in-memory EvidenceStore. "
+                        f"Original error: {type(exc).__name__}: {exc}"
                     ) from exc
 
-                state.context_compaction_strength = int(best_strength or next_strength)
+                state.context_compaction_strength = next_strength
                 state.context_compactions += 1
                 state.evidence_records = self.evidence_store.count
-                state.last_request_characters = best_size
+                state.last_request_characters = candidate_size
                 state.last_prompt_characters = self.context_manager.estimate_message_chars(
-                    best_candidate
+                    candidate
                 )
-                # Retry immediately with a materially smaller prompt. The next
-                # request is not counted as a new investigation turn.
+                # Retry with compacted conversation context. This is a response
+                # to an actual provider/model rejection, not a token budget.
                 continue
 
     @staticmethod
@@ -517,10 +379,8 @@ class AgentOrchestrator:
                 (state.finalization_reason or "Investigation finalization")
                 + " A previous finalization attempt tried to call a tool."
             )
-            state.context_compaction_strength = max(
-                3, state.context_compaction_strength
-            )
-            state.context_compactions += 1
+            # A tool-call protocol error is not a request-size error. Retry with
+            # a separate text-only prompt without discarding any evidence.
             return True
 
         state.finalization_fallback_used = True
@@ -707,9 +567,6 @@ class AgentOrchestrator:
                     state.finalization_reason = (
                         "Repeated identical tool requests produced no new evidence."
                     )
-                    if state.context_compaction_strength < 2:
-                        state.context_compaction_strength = 2
-                        state.context_compactions += 1
                     state.add_message(
                         AgentMessage(
                             role=MessageRole.USER,
@@ -770,20 +627,6 @@ class AgentOrchestrator:
                         "Provider returned an empty assistant message; retrying "
                         "with a compact final-answer request."
                     )
-                    restore_budget = getattr(
-                        self.provider, "restore_completion_budget", None
-                    )
-                    if callable(restore_budget):
-                        restored = restore_budget()
-                        state.max_completion_tokens_per_response = int(restored)
-
-                    previous_strength = state.context_compaction_strength
-                    state.context_compaction_strength = max(
-                        2, state.context_compaction_strength
-                    )
-                    if state.context_compaction_strength > previous_strength:
-                        state.context_compactions += 1
-
                     state.add_message(
                         AgentMessage(
                             role=MessageRole.USER,

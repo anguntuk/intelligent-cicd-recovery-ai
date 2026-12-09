@@ -104,6 +104,7 @@ def test_no_progress_switches_to_clean_text_only_finalizer_with_evidence():
 
     assert result.status == AgentStatus.COMPLETED
     assert result.no_progress_events == 1
+    assert result.context_compactions == 0
     assert tool.calls == 1
     assert provider.calls[3][1] == []
     final_messages = provider.calls[3][0]
@@ -133,6 +134,7 @@ def test_blocked_tool_call_during_finalization_gets_one_clean_retry():
     assert result.status == AgentStatus.COMPLETED
     assert result.finalization_tool_call_errors == 1
     assert result.finalization_retry_count == 1
+    assert result.context_compactions == 0
     assert result.finalization_fallback_used is False
     assert "settings.json" in result.final_answer
     assert provider.calls[3][1] == []
@@ -192,7 +194,8 @@ def test_finalization_evidence_payload_is_text_only_and_json_serializable():
         "tools": provider.calls[3][1],
     }
 
-    assert "SELECTED EVIDENCE EXCERPTS" in user_prompt
+    assert '"file_path": "src/build.py"' in user_prompt
+    assert "The build reads settings.json before compilation." in user_prompt
     assert json.loads(json.dumps(payload))["tools"] == []
 
 
