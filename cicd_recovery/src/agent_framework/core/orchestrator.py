@@ -367,15 +367,39 @@ class AgentOrchestrator:
                         state.last_provider_error_category = "provider_error"
                     raise
 
-                state.provider_size_errors += 1
+                # Keep TPM rate limits distinct from request-size/context-window
+                # errors. A TPM limit can benefit from a smaller prompt, but it
+                # is still a rate-limit event rather than an oversized request.
+                is_normalized_tpm_rate_limit = (
+                    isinstance(exc, ProviderError)
+                    and exc.category == ProviderErrorCategory.RATE_LIMIT
+                    and exc.limit_kind == "tpm"
+                )
+                if not is_normalized_tpm_rate_limit:
+                    state.provider_size_errors += 1
                 state.last_provider_error_category = (
                     exc.category.value if isinstance(exc, ProviderError)
                     else "request_size_or_tpm"
                 )
 
+                # Always initialize the parsed values. Normalized ProviderError
+                # instances carry structured TPM metadata, while raw SDK errors
+                # may need to be parsed by a provider adapter. Previously this
+                # variable was only assigned in the raw-exception branch, then
+                # referenced below for both branches; a normalized TPM error
+                # therefore raised UnboundLocalError and stopped the agent.
+                parsed_tpm: tuple[int, int] | None = None
+                tpm_used: int | None = None
                 if isinstance(exc, ProviderError):
                     state.provider_tpm_limit = exc.limit
                     state.last_requested_tokens = exc.requested
+                    if (
+                        exc.limit_kind == "tpm"
+                        and exc.limit is not None
+                        and exc.requested is not None
+                    ):
+                        parsed_tpm = (exc.limit, exc.requested)
+                        tpm_used = exc.used
                 else:
                     tpm_parser = getattr(self.provider, "parse_tpm_limit_error", None)
                     parsed_tpm = tpm_parser(exc) if callable(tpm_parser) else None
@@ -395,7 +419,21 @@ class AgentOrchestrator:
                 best_size = old_size
 
                 if parsed_tpm and parsed_tpm[1] > 0:
-                    target_fraction = max(0.70, min(0.88, (parsed_tpm[0] / parsed_tpm[1]) * 0.90))
+                    # For providers that report current window usage, compact
+                    # against the remaining allowance, not the total window.
+                    # Raw legacy provider parsers may only return (limit,
+                    # requested), in which case used remains unknown.
+                    available_tokens = max(
+                        0,
+                        parsed_tpm[0] - (tpm_used or 0),
+                    )
+                    target_fraction = max(
+                        0.70,
+                        min(
+                            0.88,
+                            (available_tokens / parsed_tpm[1]) * 0.90,
+                        ),
+                    )
                 else:
                     target_fraction = 0.82
 
