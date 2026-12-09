@@ -9,7 +9,8 @@ from agent_framework.core.models import (
     ToolDefinition,
 )
 
-from agent_framework.providers.base import LLMProvider
+from agent_framework.providers.base import LLMProvider, ProviderCapabilities
+from agent_framework.providers.errors import normalize_provider_exception
 
 from agent_framework.providers.groq_mapping import (
     message_to_groq,
@@ -26,9 +27,10 @@ class GroqProvider(LLMProvider):
         model: str,
         api_key: str | None = None,
         timeout: float = 30.0,
-        max_retries: int = 2,
+        max_retries: int = 0,
         client: Any | None = None,
         max_completion_tokens: int | None = None,
+        context_window_tokens: int | None = None,
     ):
 
         if not isinstance(model, str) or not model.strip():
@@ -54,7 +56,24 @@ class GroqProvider(LLMProvider):
         if type(configured_completion_tokens) is not int or configured_completion_tokens < 1:
             raise ValueError("max_completion_tokens must be a positive integer")
 
+        if context_window_tokens is None:
+            import os
+            raw_context_window = os.environ.get("AGENT_MODEL_CONTEXT_TOKENS", "").strip()
+            if raw_context_window:
+                try:
+                    context_window_tokens = int(raw_context_window)
+                except ValueError as exc:
+                    raise ValueError(
+                        "AGENT_MODEL_CONTEXT_TOKENS must be a positive integer"
+                    ) from exc
+        if context_window_tokens is not None and (
+            type(context_window_tokens) is not int or context_window_tokens < 1
+        ):
+            raise ValueError("context_window_tokens must be a positive integer")
+
+        self.provider_name = "groq"
         self.model = model
+        self.context_window_tokens = context_window_tokens
         self.initial_max_completion_tokens = configured_completion_tokens
         self.max_completion_tokens = configured_completion_tokens
         self.reasoning_effort = "medium"
@@ -74,11 +93,22 @@ class GroqProvider(LLMProvider):
             self.client = Groq(
                 api_key=api_key,
                 timeout=timeout,
+                # Retry policy is owned by the provider-neutral resilience wrapper.
                 max_retries=max_retries,
             )
 
         else:
             self.client = client
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            supports_tools=True,
+            supports_json_mode=True,
+            supports_streaming=False,
+            context_window_tokens=self.context_window_tokens,
+            exact_token_estimation=False,
+        )
 
     @staticmethod
     def parse_tpm_limit_error(error: Exception) -> tuple[int, int] | None:
@@ -150,9 +180,10 @@ class GroqProvider(LLMProvider):
             request["temperature"] = 0
 
         # 4. Call the Groq API
-        completion = self.client.chat.completions.create(
-            **request
-        )
+        try:
+            completion = self.client.chat.completions.create(**request)
+        except Exception as exc:
+            raise normalize_provider_exception(exc, provider=self.provider_name) from exc
 
         # 5. Convert the SDK response into a dictionary
         if isinstance(completion, Mapping):

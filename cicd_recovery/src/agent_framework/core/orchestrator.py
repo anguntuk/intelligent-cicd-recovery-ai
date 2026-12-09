@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
-import re
-from pathlib import PurePosixPath
 from typing import Any
 
 from agent_framework.core.context_manager import ConversationContextManager
@@ -18,8 +15,15 @@ from agent_framework.core.models import (
 )
 from agent_framework.core.state import AgentState, AgentStatus
 from agent_framework.providers.base import LLMProvider
-from agent_framework.safety.repository_access import redact_sensitive_text
+from agent_framework.providers.errors import (
+    ProviderError,
+    ProviderErrorCategory,
+    ProviderErrorDetails,
+)
+from agent_framework.token_management.budget import TokenBudgetManager
+from agent_framework.tools.profiles import ToolProfileSelector
 from agent_framework.tools.executor import ToolExecutor
+from agent_framework.tools.executor import safe_request_summary
 
 
 class AgentOrchestrator:
@@ -32,6 +36,10 @@ class AgentOrchestrator:
 
     INLINE_RESULT_CHARS = 6000
 
+    @staticmethod
+    def _safe_request_summary(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return safe_request_summary(tool_name, arguments)
+
     def __init__(
         self,
         provider: LLMProvider,
@@ -39,6 +47,8 @@ class AgentOrchestrator:
         evidence_store: EvidenceStore | None = None,
         context_manager: ConversationContextManager | None = None,
         inline_result_chars: int = INLINE_RESULT_CHARS,
+        token_budget_manager: TokenBudgetManager | None = None,
+        tool_profile_selector: ToolProfileSelector | None = None,
     ):
         if type(inline_result_chars) is not int or inline_result_chars < 500:
             raise ValueError("inline_result_chars must be an integer of at least 500")
@@ -50,6 +60,9 @@ class AgentOrchestrator:
             self.evidence_store
         )
         self.inline_result_chars = inline_result_chars
+        self.token_budget_manager = token_budget_manager or TokenBudgetManager.from_provider(provider)
+        self.tool_profile_selector = tool_profile_selector or ToolProfileSelector()
+        self._evidence_tools_enabled = False
 
     @staticmethod
     def _signature(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -60,103 +73,6 @@ class AgentOrchestrator:
             ensure_ascii=False,
             default=str,
         )
-
-    @staticmethod
-    def _safe_request_summary(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Summarize tool arguments for reports without logging raw search text/secrets."""
-        summary: dict[str, Any] = {
-            "argument_names": sorted(str(key) for key in arguments),
-        }
-
-        if tool_name == "get_evidence":
-            evidence_id = arguments.get("evidence_id")
-            if isinstance(evidence_id, str) and re.fullmatch(r"EV-\d{6}", evidence_id):
-                summary["evidence_id"] = evidence_id
-            elif evidence_id is not None:
-                summary["evidence_id_format"] = "invalid_or_unrecognized"
-
-            field_path = arguments.get("field_path")
-            if isinstance(field_path, str):
-                safe_field_path = redact_sensitive_text(field_path).strip()
-                if safe_field_path and len(safe_field_path) <= 160 and re.fullmatch(
-                    r"[A-Za-z0-9_.\-/]+", safe_field_path
-                ):
-                    summary["field_path"] = safe_field_path
-                else:
-                    summary["field_path"] = "provided_but_redacted_or_unrecognized"
-
-            for key in ("start_line", "line_count"):
-                value = arguments.get(key)
-                if type(value) is int:
-                    summary[key] = value
-
-        elif tool_name == "list_evidence":
-            for key in ("offset", "page_size"):
-                value = arguments.get(key)
-                if type(value) is int:
-                    summary[key] = value
-
-        elif tool_name == "list_repository_files":
-            path_value = arguments.get("relative_path", ".")
-            if isinstance(path_value, str):
-                normalized = redact_sensitive_text(path_value).strip().replace("\\", "/")
-                if (
-                    normalized
-                    and len(normalized) <= 180
-                    and not PurePosixPath(normalized).is_absolute()
-                    and not re.match(r"^[A-Za-z]:/", normalized)
-                    and ".." not in PurePosixPath(normalized).parts
-                ):
-                    summary["relative_path"] = normalized
-                else:
-                    summary["relative_path"] = "provided_but_redacted_or_outside_relative_scope"
-            summary["relative_path"] = summary.get("relative_path", ".")
-            summary["offset"] = arguments.get("offset", 0)
-            summary["page_size"] = arguments.get("page_size", 200)
-
-        elif tool_name == "inspect_file":
-            path_value = arguments.get("file_path", arguments.get("path"))
-            if isinstance(path_value, str):
-                normalized = redact_sensitive_text(path_value).strip().replace("\\", "/")
-                if (
-                    normalized
-                    and len(normalized) <= 180
-                    and not PurePosixPath(normalized).is_absolute()
-                    and not re.match(r"^[A-Za-z]:/", normalized)
-                    and ".." not in PurePosixPath(normalized).parts
-                ):
-                    summary["file_path"] = normalized
-                else:
-                    summary["file_path"] = "provided_but_redacted_or_outside_relative_scope"
-            summary["start_line"] = arguments.get("start_line", 1)
-            summary["max_lines"] = arguments.get("max_lines", 250)
-
-        elif tool_name == "search_repository":
-            query = arguments.get("query")
-            if isinstance(query, str):
-                summary["query_length"] = len(query)
-                summary["query_fingerprint"] = hashlib.sha256(
-                    query.encode("utf-8", errors="replace")
-                ).hexdigest()[:12]
-            for key in ("relative_path", "offset", "page_size"):
-                value = arguments.get(key)
-                if key in {"offset", "page_size"} and type(value) is int:
-                    summary[key] = value
-                elif key == "relative_path" and isinstance(value, str):
-                    normalized = redact_sensitive_text(value).strip().replace("\\", "/")
-                    if (
-                        normalized
-                        and len(normalized) <= 180
-                        and not PurePosixPath(normalized).is_absolute()
-                        and not re.match(r"^[A-Za-z]:/", normalized)
-                        and ".." not in PurePosixPath(normalized).parts
-                    ):
-                        summary[key] = normalized
-            summary["relative_path"] = summary.get("relative_path", ".")
-            summary["offset"] = arguments.get("offset", 0)
-            summary["page_size"] = arguments.get("page_size", 100)
-
-        return summary
 
     @staticmethod
     def _result_fingerprint(result: dict[str, Any]) -> str:
@@ -221,6 +137,7 @@ class AgentOrchestrator:
             default=str,
         )
         preview_limit = max(1200, self.inline_result_chars // 2)
+        self._evidence_tools_enabled = True
         prepared["output"] = {
             "truncated_for_model_context": True,
             "evidence_ref": evidence_ref,
@@ -262,6 +179,110 @@ class AgentOrchestrator:
             + self._tool_schema_characters(tools)
         )
 
+    def _available_tools(self):
+        definitions = self.executor.get_definitions()
+        selected, profile = self.tool_profile_selector.select(
+            definitions,
+            evidence_tools_enabled=self._evidence_tools_enabled,
+        )
+        self._current_tool_profile = profile
+        return selected
+
+    @staticmethod
+    def _record_provider_metrics(state: AgentState, provider: LLMProvider) -> None:
+        metrics = getattr(provider, "last_call_metrics", None)
+        if not isinstance(metrics, dict):
+            return
+        state.provider_transport_attempts += int(metrics.get("transport_attempts", 0) or 0)
+        state.provider_transport_retries += int(metrics.get("retries", 0) or 0)
+        state.provider_rate_limit_errors += int(metrics.get("rate_limit_errors", 0) or 0)
+        state.provider_quota_exhaustions += int(metrics.get("quota_exhaustions", 0) or 0)
+        state.provider_request_size_errors += int(metrics.get("request_size_errors", 0) or 0)
+        state.provider_context_window_errors += int(metrics.get("context_window_errors", 0) or 0)
+        state.provider_unavailable_errors += int(metrics.get("unavailable_errors", 0) or 0)
+        state.provider_authentication_errors += int(metrics.get("authentication_errors", 0) or 0)
+        category = metrics.get("last_error_category")
+        if category:
+            state.last_provider_error_category = str(category)
+
+    def _assess_and_compact_to_budget(
+        self,
+        state: AgentState,
+        messages: list[AgentMessage],
+        tools,
+        *,
+        finalization: bool,
+        continuation_text: str | None,
+        finalization_retry_note: str | None,
+    ) -> list[AgentMessage]:
+        """Preflight a request when its model context window is configured.
+
+        Compaction ends when the request fits or when another compaction makes
+        no measurable reduction. There is no investigation-step/tool-call cap.
+        """
+        current = messages
+        while True:
+            snapshot = self.token_budget_manager.assess(
+                current, tools, provider=self.provider
+            )
+            state.estimated_message_tokens = snapshot.estimated_message_tokens
+            state.estimated_tool_schema_tokens = snapshot.estimated_tool_schema_tokens
+            state.estimated_input_tokens = snapshot.estimated_input_tokens
+            state.estimated_total_reserved_tokens = snapshot.estimated_total_reserved_tokens
+            state.configured_context_window_tokens = snapshot.context_window_tokens
+            state.token_estimation_method = snapshot.estimation_method
+            state.tool_schema_profile = getattr(self, "_current_tool_profile", "unknown")
+            if not snapshot.needs_compaction:
+                return current
+
+            next_strength = max(2, state.context_compaction_strength + 1)
+            if finalization or continuation_text is not None:
+                candidate = self.context_manager.finalization_messages(
+                    state.messages,
+                    reason=state.finalization_reason,
+                    strength=next_strength,
+                    retry_note=finalization_retry_note,
+                    continuation_text=continuation_text,
+                )
+            else:
+                candidate = self.context_manager.compact_messages(
+                    state.messages,
+                    strength=next_strength,
+                )
+            candidate_snapshot = self.token_budget_manager.assess(
+                candidate, tools, provider=self.provider
+            )
+            if candidate_snapshot.estimated_input_tokens >= snapshot.estimated_input_tokens:
+                raise ProviderError(
+                    "The request still exceeds the configured model context window after useful context compaction.",
+                    details=ProviderErrorDetails(
+                        provider=getattr(self.provider, "provider_name", "unknown"),
+                        category=ProviderErrorCategory.CONTEXT_WINDOW_EXCEEDED,
+                        retryable=False,
+                    ),
+                )
+            self._evidence_tools_enabled = True
+            state.context_compaction_strength = next_strength
+            state.context_compactions += 1
+            current = candidate
+
+    @staticmethod
+    def _is_request_compaction_error(exc: Exception) -> bool:
+        if isinstance(exc, ProviderError):
+            if exc.category in {
+                ProviderErrorCategory.REQUEST_TOO_LARGE,
+                ProviderErrorCategory.CONTEXT_WINDOW_EXCEEDED,
+            }:
+                return True
+            # A token-per-minute limit can sometimes be relieved by removing
+            # redundant prompt/tool-schema content; request-per-minute limits
+            # should instead be handled by the retry policy only.
+            return (
+                exc.category == ProviderErrorCategory.RATE_LIMIT
+                and exc.limit_kind == "tpm"
+            )
+        return ConversationContextManager.is_context_size_error(exc)
+
     def _generate_with_adaptive_context(
         self,
         state: AgentState,
@@ -289,6 +310,14 @@ class AgentOrchestrator:
             else:
                 messages = self._provider_messages(state)
 
+            messages = self._assess_and_compact_to_budget(
+                state,
+                messages,
+                tools,
+                finalization=finalization,
+                continuation_text=continuation_text,
+                finalization_retry_note=finalization_retry_note,
+            )
             state.provider_request_attempts += 1
             state.last_prompt_characters = (
                 self.context_manager.estimate_message_chars(messages)
@@ -297,6 +326,7 @@ class AgentOrchestrator:
             state.last_request_characters = (
                 state.last_prompt_characters + state.last_tool_schema_characters
             )
+            state.tool_schema_profile = getattr(self, "_current_tool_profile", "finalization" if finalization else "unknown")
             configured_completion_budget = getattr(
                 self.provider, "max_completion_tokens", None
             )
@@ -310,6 +340,7 @@ class AgentOrchestrator:
                     messages=messages,
                     tools=tools,
                 )
+                self._record_provider_metrics(state, self.provider)
                 state.last_provider_error_category = None
                 usage = getattr(response, "usage", None)
                 if usage is not None:
@@ -328,20 +359,28 @@ class AgentOrchestrator:
                 )
                 return response
             except Exception as exc:
-                if not self.context_manager.is_context_size_error(exc):
-                    state.last_provider_error_category = "provider_error"
+                self._record_provider_metrics(state, self.provider)
+                if not self._is_request_compaction_error(exc):
+                    if isinstance(exc, ProviderError):
+                        state.last_provider_error_category = exc.category.value
+                    else:
+                        state.last_provider_error_category = "provider_error"
                     raise
 
                 state.provider_size_errors += 1
-                state.last_provider_error_category = "request_size_or_tpm"
+                state.last_provider_error_category = (
+                    exc.category.value if isinstance(exc, ProviderError)
+                    else "request_size_or_tpm"
+                )
 
-                # Record provider-supplied numbers for diagnosis. Do not reduce
-                # max_completion_tokens here: the current failure run shows that
-                # repeated reductions reached 256 without fixing the prompt size.
-                tpm_parser = getattr(self.provider, "parse_tpm_limit_error", None)
-                parsed_tpm = tpm_parser(exc) if callable(tpm_parser) else None
-                if parsed_tpm:
-                    state.provider_tpm_limit, state.last_requested_tokens = parsed_tpm
+                if isinstance(exc, ProviderError):
+                    state.provider_tpm_limit = exc.limit
+                    state.last_requested_tokens = exc.requested
+                else:
+                    tpm_parser = getattr(self.provider, "parse_tpm_limit_error", None)
+                    parsed_tpm = tpm_parser(exc) if callable(tpm_parser) else None
+                    if parsed_tpm:
+                        state.provider_tpm_limit, state.last_requested_tokens = parsed_tpm
 
                 old_size = self._request_characters(messages, tools)
                 # A 413 that is only slightly above the TPM request budget still
@@ -349,6 +388,7 @@ class AgentOrchestrator:
                 # old activity and excess initial context, rather than doing a
                 # cosmetic level-1 compaction.
                 next_strength = max(2, state.context_compaction_strength + 1)
+                self._evidence_tools_enabled = True
                 previous_candidate_size: int | None = None
                 best_candidate = None
                 best_strength = None
@@ -389,7 +429,7 @@ class AgentOrchestrator:
 
                 if best_candidate is None:
                     raise RuntimeError(
-                        "Groq rejected the request size, but the conversation "
+                        "The provider rejected the request size, but the conversation "
                         "could not be compacted further while preserving evidence "
                         "references. Reduce redundant tool output or review the "
                         "provider's request limit. Original error: "
@@ -472,7 +512,7 @@ class AgentOrchestrator:
             available_tools = (
                 []
                 if finalization_requested or continuing_final_answer
-                else self.executor.get_definitions()
+                else self._available_tools()
             )
 
             state.iteration += 1
@@ -534,26 +574,28 @@ class AgentOrchestrator:
                     if cacheable and signature in successful_result_cache:
                         if signature in replayed_signatures:
                             state.no_progress_events += 1
+                            state.tool_no_progress_guard_events += 1
                             turn_detected_repeated_result = True
                             result = {
                                 "tool_call_id": tool_call.id,
                                 "tool_name": tool_call.name,
                                 "status": "no_progress",
-                                "no_progress_detected": True,
                                 "output": None,
+                                "request_summary": self._safe_request_summary(
+                                    tool_call.name,
+                                    tool_call.arguments,
+                                ),
                                 "error": {
                                     "type": "NoProgressDetected",
-                                    "code": "repeated_cached_request",
-                                    "category": "orchestration_guard",
                                     "message": (
-                                        "The same successful read-only request and its "
-                                        "cached result have already been returned. Use "
-                                        "the existing evidence or make a materially "
-                                        "different request."
+                                        "This exact read-only request and its result "
+                                        "have already been returned. Use that evidence "
+                                        "or make a materially different request."
                                     ),
+                                    "code": "no_progress",
+                                    "category": "orchestration_guard",
                                 },
                             }
-                            state.tool_no_progress_guard_events += 1
                         else:
                             result = copy.deepcopy(
                                 successful_result_cache[signature]
@@ -573,9 +615,6 @@ class AgentOrchestrator:
                             tool_result = self.executor.execute(tool_call)
                             state.tool_executions += 1
                             result = tool_result.to_dict()
-                            result["request_summary"] = self._safe_request_summary(
-                                tool_call.name, tool_call.arguments
-                            )
                         except Exception as exc:
                             state.tool_executions += 1
                             result = {
@@ -585,13 +624,8 @@ class AgentOrchestrator:
                                 "output": None,
                                 "error": {
                                     "type": type(exc).__name__,
-                                    "code": "orchestrator_tool_dispatch_error",
-                                    "category": "orchestration_runtime",
-                                    "message": "Tool dispatch failed unexpectedly. Check the sanitized diagnostic event.",
+                                    "message": str(exc),
                                 },
-                                "request_summary": self._safe_request_summary(
-                                    tool_call.name, tool_call.arguments
-                                ),
                             }
 
                         status = result.get("status")
@@ -604,9 +638,7 @@ class AgentOrchestrator:
                         previous_fingerprint = last_result_fingerprints.get(signature)
                         if previous_fingerprint == fingerprint:
                             state.no_progress_events += 1
-                            state.tool_no_progress_guard_events += 1
                             turn_detected_repeated_result = True
-                            result["no_progress_detected"] = True
                         else:
                             turn_added_new_evidence = True
                         last_result_fingerprints[signature] = fingerprint
@@ -625,11 +657,6 @@ class AgentOrchestrator:
                             result, raw_characters = self._store_and_prepare_result(
                                 result, tool_call
                             )
-
-                    if "request_summary" not in result:
-                        result["request_summary"] = self._safe_request_summary(
-                            tool_call.name, tool_call.arguments
-                        )
 
                     state.tool_result_characters += raw_characters or len(
                         json.dumps(result, ensure_ascii=False, default=str)

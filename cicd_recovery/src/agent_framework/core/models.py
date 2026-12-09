@@ -63,6 +63,7 @@ class ToolExecutionResult:
     status: ToolExecutionStatus
 
     output: Any = None
+    request_summary: dict[str, Any] | None = None
 
     error_type: str | None = None
     error_message: str | None = None
@@ -81,13 +82,16 @@ class ToolExecutionResult:
                 "category": self.error_category,
             }
 
-        return {
+        payload = {
             "tool_call_id": self.tool_call_id,
             "tool_name": self.tool_name,
             "status": self.status.value,
             "output": self.output,
             "error": error,
         }
+        if self.request_summary is not None:
+            payload["request_summary"] = self.request_summary
+        return payload
 
 
 @dataclass(frozen=True)
@@ -95,4 +99,3 @@ class ToolDefinition:
     name: str
     description: str
     parameters: dict[str, Any]
-

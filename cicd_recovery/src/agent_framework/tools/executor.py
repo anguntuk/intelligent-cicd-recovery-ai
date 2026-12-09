@@ -1,5 +1,6 @@
 
 import time
+import hashlib
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -22,6 +23,44 @@ from agent_framework.tools.audit import (
     ToolAuditLogger,
 )
 from agent_framework.tools.registry import ToolRegistry
+
+
+def safe_request_summary(tool_name: str, arguments: Any) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return {"argument_names": []}
+
+    argument_names = sorted(str(key) for key in arguments)
+    summary: dict[str, Any] = {"argument_names": argument_names}
+
+    if tool_name == "get_evidence":
+        for key in ("evidence_id", "field_path", "start_line", "line_count"):
+            if key in arguments:
+                summary[key] = arguments[key]
+        return summary
+
+    if tool_name in {"list_repository_files", "search_repository"}:
+        relative_path = arguments.get("relative_path", ".")
+        if not isinstance(relative_path, str) or (
+            relative_path != "." and (
+                relative_path.startswith("/") or ".." in relative_path.replace("\\", "/").split("/")
+            )
+        ):
+            relative_path = "provided_but_redacted_or_outside_relative_scope"
+        summary["relative_path"] = relative_path
+        summary["offset"] = arguments.get("offset", 0)
+        summary["page_size"] = arguments.get(
+            "page_size",
+            200 if tool_name == "list_repository_files" else 100,
+        )
+        if tool_name == "search_repository" and "query" in arguments:
+            query = str(arguments["query"])
+            summary["query_length"] = len(query)
+            summary["query_fingerprint"] = hashlib.sha256(
+                query.encode("utf-8")
+            ).hexdigest()[:16]
+        return summary
+
+    return summary
 
 
 def _safe_tool_error_details(
@@ -158,6 +197,7 @@ class ToolExecutor:
     def execute(self, tool_call: ToolCall) -> ToolExecutionResult:
 
         start_time = time.perf_counter()
+        request_summary = safe_request_summary(tool_call.name, tool_call.arguments)
 
         authorization = AuthorizationDecision.NOT_CHECKED
         access_level = None
@@ -183,6 +223,7 @@ class ToolExecutor:
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.name,
                 status=ToolExecutionStatus.REJECTED,
+                request_summary=request_summary,
                 error_type="ToolNotFoundError",
                 error_message="Requested tool is not registered.",
                 error_code="tool_not_registered",
@@ -216,6 +257,7 @@ class ToolExecutor:
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.name,
                 status=ToolExecutionStatus.REJECTED,
+                request_summary=request_summary,
                 error_type="PermissionError",
                 error_message=(
                     "Operation is not permitted by the current safety policy."
@@ -279,6 +321,7 @@ class ToolExecutor:
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.name,
                 status=execution_status,
+                request_summary=request_summary,
                 error_type=error_type,
                 error_message=error_message,
                 error_code=error_code,
@@ -301,4 +344,5 @@ class ToolExecutor:
             tool_name=tool_call.name,
             status=ToolExecutionStatus.SUCCEEDED,
             output=result,
+            request_summary=request_summary,
         )

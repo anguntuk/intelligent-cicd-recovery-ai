@@ -23,9 +23,9 @@ class AgentState:
     tool_calls_requested: int = 0
     tool_executions: int = 0
     tool_cache_hits: int = 0
+    tool_no_progress_guard_events: int = 0
     tool_failures: int = 0
     tool_rejections: int = 0
-    tool_no_progress_guard_events: int = 0
     no_progress_events: int = 0
     provider_request_attempts: int = 0
     provider_size_errors: int = 0
@@ -53,6 +53,23 @@ class AgentState:
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    # Provider-neutral transport/runtime telemetry. These metrics do not limit
+    # investigation depth or the number of tool calls.
+    provider_transport_attempts: int = 0
+    provider_transport_retries: int = 0
+    provider_rate_limit_errors: int = 0
+    provider_quota_exhaustions: int = 0
+    provider_request_size_errors: int = 0
+    provider_context_window_errors: int = 0
+    provider_unavailable_errors: int = 0
+    provider_authentication_errors: int = 0
+    estimated_message_tokens: int = 0
+    estimated_tool_schema_tokens: int = 0
+    estimated_input_tokens: int = 0
+    estimated_total_reserved_tokens: int = 0
+    configured_context_window_tokens: int | None = None
+    token_estimation_method: str | None = None
+    tool_schema_profile: str | None = None
 
     def add_message(self, message: AgentMessage) -> None:
         self.messages.append(message)

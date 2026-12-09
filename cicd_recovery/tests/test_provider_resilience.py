@@ -1,0 +1,100 @@
+from collections import deque
+
+import pytest
+
+from agent_framework.core.models import AgentMessage, AgentResponse, FinishReason, MessageRole
+from agent_framework.providers.base import LLMProvider
+from agent_framework.providers.errors import ProviderError, ProviderErrorCategory
+from agent_framework.providers.resilience import ResilientLLMProvider, RetryPolicy
+
+
+class SequenceProvider(LLMProvider):
+    provider_name = "test"
+    model = "test-model"
+
+    def __init__(self, outcomes):
+        self.outcomes = deque(outcomes)
+
+    def generate_response(self, messages, tools=None):
+        outcome = self.outcomes.popleft()
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def response(text="ok"):
+    return AgentResponse(
+        message=AgentMessage(role=MessageRole.ASSISTANT, content=text),
+        finish_reason=FinishReason.STOP,
+    )
+
+
+def test_retries_tpm_error_after_provider_suggested_delay():
+    class TPMError(RuntimeError):
+        status_code = 429
+
+    provider = SequenceProvider([
+        TPMError("Rate limit reached on tokens per minute. Please try again in 502ms"),
+        response("recovered"),
+    ])
+    delays = []
+    resilient = ResilientLLMProvider(
+        provider,
+        RetryPolicy(max_retries=2, base_delay_seconds=0.5, jitter_fraction=0),
+        sleeper=delays.append,
+    )
+
+    result = resilient.generate_response([AgentMessage(role=MessageRole.USER, content="hello")])
+
+    assert result.message.content == "recovered"
+    assert delays == [0.502]
+    assert resilient.last_call_metrics["transport_attempts"] == 2
+    assert resilient.last_call_metrics["retries"] == 1
+    assert resilient.last_call_metrics["rate_limit_errors"] == 1
+
+
+def test_does_not_retry_quota_exhaustion():
+    class QuotaError(RuntimeError):
+        status_code = 429
+
+    provider = SequenceProvider([QuotaError("Daily quota exhausted")])
+    delays = []
+    resilient = ResilientLLMProvider(
+        provider,
+        RetryPolicy(max_retries=4),
+        sleeper=delays.append,
+    )
+
+    with pytest.raises(ProviderError) as raised:
+        resilient.generate_response([AgentMessage(role=MessageRole.USER, content="hello")])
+
+    assert raised.value.category == ProviderErrorCategory.QUOTA_EXHAUSTED
+    assert delays == []
+    assert resilient.last_call_metrics["transport_attempts"] == 1
+
+
+def test_does_not_retry_invalid_request_or_request_size_errors():
+    provider = SequenceProvider([RuntimeError("Request body too large")])
+    resilient = ResilientLLMProvider(
+        provider,
+        RetryPolicy(max_retries=3),
+        sleeper=lambda _: pytest.fail("request-size errors should be compacted, not retried here"),
+    )
+    with pytest.raises(ProviderError) as raised:
+        resilient.generate_response([AgentMessage(role=MessageRole.USER, content="hello")])
+    assert raised.value.category == ProviderErrorCategory.REQUEST_TOO_LARGE
+
+
+def test_retry_policy_respects_max_delay_instead_of_retrying_early():
+    class DelayedRateLimit(RuntimeError):
+        status_code = 429
+
+    provider = SequenceProvider([DelayedRateLimit("Rate limit; retry after 120 seconds")])
+    resilient = ResilientLLMProvider(
+        provider,
+        RetryPolicy(max_retries=3, max_delay_seconds=10),
+        sleeper=lambda _: pytest.fail("must not retry before provider reset time"),
+    )
+    with pytest.raises(ProviderError):
+        resilient.generate_response([AgentMessage(role=MessageRole.USER, content="hello")])
+    assert resilient.last_call_metrics["transport_attempts"] == 1

@@ -12,7 +12,8 @@ from agent_framework.core.evidence_store import EvidenceStore
 from agent_framework.core.models import AgentMessage, MessageRole
 from agent_framework.core.orchestrator import AgentOrchestrator
 from agent_framework.core.state import AgentState
-from agent_framework.providers.groq_provider import GroqProvider
+from agent_framework.providers.registry import build_default_provider_registry
+from agent_framework.providers.resilience import ResilientLLMProvider, RetryPolicy
 from agent_framework.safety.policy import SafetyPolicy
 from agent_framework.tools.evidence_tools import GetEvidenceTool, ListEvidenceTool
 from agent_framework.tools.executor import ToolExecutor
@@ -137,9 +138,8 @@ def _extract_tool_results(state: AgentState) -> list[dict[str, Any]]:
                 "tool_call_id": payload.get("tool_call_id", message.tool_call_id),
                 "tool_name": payload.get("tool_name", message.name),
                 "status": payload.get("status", "unknown"),
-                "error": payload.get("error"),
                 "request_summary": payload.get("request_summary"),
-                "no_progress_detected": payload.get("no_progress_detected", False),
+                "error": payload.get("error"),
                 "evidence_ref": payload.get("evidence_ref"),
                 "cache_reused": payload.get("cache_reused", False),
                 "cached_from_tool_call_id": payload.get("cached_from_tool_call_id"),
@@ -151,8 +151,15 @@ def main() -> int:
     repo_root = Path(_required_env("AGENT_REPO_ROOT")).resolve()
     failure_context = Path(_required_env("AGENT_FAILURE_CONTEXT")).resolve()
     output_dir = Path(os.environ.get("AGENT_OUTPUT_DIR", "agent-investigation")).resolve()
-    model = _required_env("GROQ_MODEL")
-    _required_env("GROQ_API_KEY")  # Groq SDK reads this value from the environment.
+    provider_name = os.environ.get("AGENT_PROVIDER", "groq").strip().casefold()
+    model = (
+        os.environ.get("AGENT_MODEL", "").strip()
+        or os.environ.get("GROQ_MODEL", "").strip()
+    )
+    if not model:
+        raise ValueError("Set AGENT_MODEL (or GROQ_MODEL for backward compatibility)")
+    if provider_name == "groq":
+        _required_env("GROQ_API_KEY")  # Groq SDK reads this value from the environment.
 
     if not repo_root.is_dir():
         raise ValueError(f"Repository directory does not exist: {repo_root}")
@@ -193,7 +200,12 @@ def main() -> int:
         policy=SafetyPolicy(),
     )
 
-    provider = GroqProvider(model=model)
+    provider_registry = build_default_provider_registry()
+    adapter = provider_registry.create(provider_name, model=model)
+    provider = ResilientLLMProvider(
+        adapter,
+        retry_policy=RetryPolicy.from_environment(),
+    )
     inline_result_chars = int(
         os.environ.get("AGENT_INLINE_TOOL_RESULT_CHARS", "6000")
     )
@@ -281,7 +293,7 @@ are advisory only; no remediation or repository write action is authorized. """
 
     print(f"Starting read-only investigation for {len(unknown_analyses)} unknown failure(s).")
     print(f"Repository: {repo_root}")
-    print(f"Provider: Groq; model: {model}")
+    print(f"Provider: {provider.provider_name}; model: {provider.model}")
     orchestrator.run(state)
 
     status = getattr(state.status, "value", str(state.status))
@@ -294,8 +306,8 @@ are advisory only; no remediation or repository write action is authorized. """
         "source_run_id": workflow_run.get("id"),
         "source_branch": workflow_run.get("head_branch"),
         "source_sha": workflow_run.get("head_sha"),
-        "provider": "groq",
-        "model": model,
+        "provider": provider.provider_name,
+        "model": provider.model,
         "agent_status": status,
         "iterations": state.iteration,
         "tool_calls_requested": state.tool_calls_requested,
@@ -303,9 +315,16 @@ are advisory only; no remediation or repository write action is authorized. """
         "tool_cache_hits": state.tool_cache_hits,
         "tool_failures": state.tool_failures,
         "tool_rejections": state.tool_rejections,
-        "tool_no_progress_guard_events": state.tool_no_progress_guard_events,
         "no_progress_events": state.no_progress_events,
         "provider_request_attempts": state.provider_request_attempts,
+        "provider_transport_attempts": state.provider_transport_attempts,
+        "provider_transport_retries": state.provider_transport_retries,
+        "provider_rate_limit_errors": state.provider_rate_limit_errors,
+        "provider_quota_exhaustions": state.provider_quota_exhaustions,
+        "provider_request_size_errors": state.provider_request_size_errors,
+        "provider_context_window_errors": state.provider_context_window_errors,
+        "provider_unavailable_errors": state.provider_unavailable_errors,
+        "provider_authentication_errors": state.provider_authentication_errors,
         "provider_size_errors": state.provider_size_errors,
         "provider_completion_budget_adjustments": state.provider_completion_budget_adjustments,
         "provider_tpm_limit": state.provider_tpm_limit,
@@ -316,6 +335,13 @@ are advisory only; no remediation or repository write action is authorized. """
         "last_prompt_characters": state.last_prompt_characters,
         "last_tool_schema_characters": state.last_tool_schema_characters,
         "last_request_characters": state.last_request_characters,
+        "estimated_message_tokens": state.estimated_message_tokens,
+        "estimated_tool_schema_tokens": state.estimated_tool_schema_tokens,
+        "estimated_input_tokens": state.estimated_input_tokens,
+        "estimated_total_reserved_tokens": state.estimated_total_reserved_tokens,
+        "configured_context_window_tokens": state.configured_context_window_tokens,
+        "token_estimation_method": state.token_estimation_method,
+        "tool_schema_profile": state.tool_schema_profile,
         "last_finish_reason": state.last_finish_reason,
         "last_response_content_characters": state.last_response_content_characters,
         "last_response_reasoning_characters": state.last_response_reasoning_characters,
@@ -334,11 +360,6 @@ are advisory only; no remediation or repository write action is authorized. """
         "finalization_reason": state.finalization_reason,
         "stop_reason": state.stop_reason,
         "tools_executed": tool_results,
-        "tool_diagnostics": [
-            item for item in tool_results
-            if item.get("status") in {"failed", "rejected", "no_progress"}
-            or item.get("no_progress_detected") is True
-        ],
         "final_answer": final_answer,
         "remediation_performed": False,
         "commit_performed": False,
@@ -363,29 +384,6 @@ are advisory only; no remediation or repository write action is authorized. """
             line += " (cached result reused)"
         if item.get("evidence_ref"):
             line += f"; evidence `{item['evidence_ref']}`"
-        if item.get("no_progress_detected"):
-            line += "; no_progress_guard=true"
-        if item.get("cache_reused"):
-            cached_from = item.get("cached_from_tool_call_id")
-            if cached_from:
-                line += f"; cached from `{cached_from}`"
-        request_summary = item.get("request_summary")
-        if request_summary:
-            line += "; request=" + json.dumps(
-                request_summary, ensure_ascii=False, sort_keys=True
-            )
-        error = item.get("error")
-        if isinstance(error, dict):
-            code = error.get("code")
-            category = error.get("category")
-            message = error.get("message")
-            if code:
-                line += f"; error_code=`{code}`"
-            if category:
-                line += f"; error_category=`{category}`"
-            if message:
-                safe_message = str(message).replace("\n", " ")[:400]
-                line += f"; error_message=`{safe_message}`"
         tool_lines.append(line)
     if not tool_lines:
         tool_lines = ["- No tools were executed."]
@@ -404,9 +402,16 @@ are advisory only; no remediation or repository write action is authorized. """
         f"- Cached result reuses: `{state.tool_cache_hits}`",
         f"- Tool failures: `{state.tool_failures}`",
         f"- Tool rejections: `{state.tool_rejections}`",
-        f"- Tool no-progress guard events: `{state.tool_no_progress_guard_events}`",
         f"- No-progress events: `{state.no_progress_events}`",
-        f"- Provider request attempts: `{state.provider_request_attempts}`",
+        f"- Provider request attempts (logical): `{state.provider_request_attempts}`",
+        f"- Provider transport attempts: `{state.provider_transport_attempts}`",
+        f"- Provider transport retries: `{state.provider_transport_retries}`",
+        f"- Provider rate-limit errors: `{state.provider_rate_limit_errors}`",
+        f"- Provider quota exhaustions: `{state.provider_quota_exhaustions}`",
+        f"- Provider request-size errors: `{state.provider_request_size_errors}`",
+        f"- Provider context-window errors: `{state.provider_context_window_errors}`",
+        f"- Provider unavailable errors: `{state.provider_unavailable_errors}`",
+        f"- Provider authentication errors: `{state.provider_authentication_errors}`",
         f"- Provider size/TPM errors: `{state.provider_size_errors}`",
         f"- Completion-budget adjustments: `{state.provider_completion_budget_adjustments}`",
         f"- Last TPM limit/requested: `{state.provider_tpm_limit}` / `{state.last_requested_tokens}`",
@@ -415,6 +420,11 @@ are advisory only; no remediation or repository write action is authorized. """
         f"- Last prompt characters (messages only): `{state.last_prompt_characters}`",
         f"- Last tool-schema characters: `{state.last_tool_schema_characters}`",
         f"- Last estimated request characters: `{state.last_request_characters}`",
+        f"- Estimated message/tool/input tokens: `{state.estimated_message_tokens}` / `{state.estimated_tool_schema_tokens}` / `{state.estimated_input_tokens}`",
+        f"- Estimated input plus output reserve: `{state.estimated_total_reserved_tokens}`",
+        f"- Configured model context window: `{state.configured_context_window_tokens or 'not configured'}`",
+        f"- Token estimation method: `{state.token_estimation_method or 'not reported'}`",
+        f"- Tool schema profile: `{state.tool_schema_profile or 'not reported'}`",
         f"- Last model finish reason: `{state.last_finish_reason or 'not reported'}`",
         f"- Last response content characters: `{state.last_response_content_characters}`",
         f"- Last response reasoning characters (not retained): `{state.last_response_reasoning_characters}`",
@@ -450,6 +460,7 @@ are advisory only; no remediation or repository write action is authorized. """
     print(f"Actual tool executions: {state.tool_executions}")
     print(f"Cached result reuses: {state.tool_cache_hits}")
     print(f"Provider request attempts: {state.provider_request_attempts}")
+    print(f"Provider transport attempts/retries: {state.provider_transport_attempts}/{state.provider_transport_retries}")
     print(f"Context compactions: {state.context_compactions}")
     print(f"Provider-reported total tokens: {state.total_tokens}")
     print(f"In-memory evidence records: {state.evidence_records}")
