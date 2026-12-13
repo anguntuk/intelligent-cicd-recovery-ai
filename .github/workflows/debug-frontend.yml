@@ -477,3 +477,62 @@ jobs:
           path: agent-investigation/
           if-no-files-found: warn
           retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # FUTURE RECOVERY VALIDATION HOOK
+  # ---------------------------------------------------------------------------
+  # This job is intentionally disabled because the uploaded project currently
+  # implements generic classification and read-only AI investigation only.
+  # Replace this placeholder with the real candidate generation + isolated
+  # build/test validation job. Do not make it depend on the read-only AI job.
+  # It must upload approval-context.json, patch.diff and validation-report.json
+  # in the artifact named by context_artifact, then set approval_required=true.
+  recovery-validation:
+    name: Recovery validation hook (disabled until implementation)
+    needs: diagnose
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      approval_required: ${{ steps.validation-contract.outputs.approval_required }}
+      context_artifact: ${{ steps.validation-contract.outputs.context_artifact }}
+    steps:
+      - name: Keep recovery path disabled until validation exists
+        id: validation-contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "approval_required=false" >> "$GITHUB_OUTPUT"
+          echo "context_artifact=" >> "$GITHUB_OUTPUT"
+          echo "Recovery validation is not implemented. No approval was requested." >> "$GITHUB_STEP_SUMMARY"
+
+  # This is the actual hand-off from debug-frontend.yml to the approval
+  # orchestration workflow. It runs only after a real recovery-validation job
+  # succeeds and explicitly marks the candidate as requiring human approval.
+  recovery-approval-integration:
+    name: Start recovery approval after validation
+    needs:
+      - diagnose
+      - recovery-validation
+    if: >-
+      ${{
+        needs.diagnose.result == 'success'
+        && needs.recovery-validation.result == 'success'
+        && needs.recovery-validation.outputs.approval_required == 'true'
+        && needs.recovery-validation.outputs.context_artifact != ''
+      }}
+    uses: ./.github/workflows/recovery-approval-integration.yml
+    with:
+      repository: ${{ github.repository }}
+      source_run_id: ${{ needs.diagnose.outputs.source_run_id }}
+      source_sha: ${{ needs.diagnose.outputs.source_sha }}
+      source_branch: ${{ needs.diagnose.outputs.source_branch }}
+      validated_context_artifact: ${{ needs.recovery-validation.outputs.context_artifact }}
+      approval_timeout_minutes: 30
+    # The called workflow's job-level permissions are narrower. This is the
+    # maximum permission envelope required for its future publisher job.
+    permissions:
+      contents: write
+      actions: write

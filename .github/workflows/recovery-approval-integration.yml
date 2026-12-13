@@ -1,0 +1,114 @@
+name: Recovery Approval Integration
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: Repository that owns the failed source commit
+        required: true
+        type: string
+      source_run_id:
+        description: Original failed CI run ID
+        required: true
+        type: string
+      source_sha:
+        description: Exact source commit SHA from the failed CI run
+        required: true
+        type: string
+      source_branch:
+        description: Source branch from the failed CI run
+        required: true
+        type: string
+      validated_context_artifact:
+        description: Artifact containing the validated approval context and evidence
+        required: true
+        type: string
+      approval_timeout_minutes:
+        description: Timeout for each approval gate
+        required: false
+        default: 30
+        type: number
+
+# The caller grants the maximum envelope required by the future publisher.
+# Every job below declares its own narrower permissions.
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  remediation-approval:
+    name: First approval - remediation
+    uses: ./.github/workflows/recovery-approval-gate.yml
+    with:
+      approval_stage: remediation
+      approval_context_artifact: ${{ inputs.validated_context_artifact }}
+      approval_timeout_minutes: ${{ inputs.approval_timeout_minutes }}
+      repository: ${{ inputs.repository }}
+      source_run_id: ${{ inputs.source_run_id }}
+      source_sha: ${{ inputs.source_sha }}
+      source_branch: ${{ inputs.source_branch }}
+    permissions:
+      contents: read
+      actions: write
+
+  # Implement this job when recovery execution and patch-review capabilities
+  # are added. It must depend on the first approval, then produce the reviewed
+  # context artifact with the exact name used by commit-approval below.
+  # It must include approval-context.json, patch.diff, validation-report.json
+  # and review-report.json. This fail-closed placeholder prevents the second
+  # approval and publishing from running before patch review is implemented.
+  recovery-patch-review:
+    name: Recovery execution and patch review (not implemented)
+    needs: remediation-approval
+    if: ${{ needs.remediation-approval.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Stop until recovery execution and patch review are implemented
+        shell: bash
+        run: |
+          echo "::error::Recovery execution and patch review are not implemented. Commit approval is blocked."
+          exit 1
+
+  commit-approval:
+    name: Second approval - commit/push
+    needs:
+      - remediation-approval
+      - recovery-patch-review
+    if: >-
+      ${{
+        needs.remediation-approval.result == 'success'
+        && needs.recovery-patch-review.result == 'success'
+      }}
+    uses: ./.github/workflows/recovery-approval-gate.yml
+    with:
+      approval_stage: commit
+      approval_context_artifact: reviewed-recovery-context-${{ inputs.source_run_id }}
+      approval_timeout_minutes: ${{ inputs.approval_timeout_minutes }}
+      repository: ${{ inputs.repository }}
+      source_run_id: ${{ inputs.source_run_id }}
+      source_sha: ${{ inputs.source_sha }}
+      source_branch: ${{ inputs.source_branch }}
+    permissions:
+      contents: read
+      actions: write
+
+  # This job intentionally fails closed until the publisher is implemented.
+  # When implemented, verify source SHA and the actual patch hash before using
+  # a write-scoped credential. Keep write access isolated to this job only.
+  controlled-publisher:
+    name: Controlled publisher (not implemented)
+    needs: commit-approval
+    if: ${{ needs.commit-approval.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Stop until controlled publishing is implemented
+        shell: bash
+        run: |
+          echo "::error::Controlled publishing is not implemented. No commit or push was performed."
+          exit 1

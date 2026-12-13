@@ -1,0 +1,314 @@
+name: Reusable Recovery Approval Gate
+
+on:
+  workflow_call:
+    inputs:
+      approval_stage:
+        description: "remediation (after validation) or commit (after patch review)"
+        required: true
+        type: string
+      approval_context_artifact:
+        description: "Artifact containing approval-context.json"
+        required: true
+        type: string
+      approval_timeout_minutes:
+        description: "Approval deadline enforced by the watchdog"
+        required: false
+        default: 30
+        type: number
+      repository:
+        description: "Repository that owns the failed source commit"
+        required: true
+        type: string
+      source_run_id:
+        description: "Original failed CI run ID"
+        required: true
+        type: string
+      source_sha:
+        description: "Exact failed source commit SHA"
+        required: true
+        type: string
+      source_branch:
+        description: "Source branch of the failed CI run"
+        required: true
+        type: string
+    outputs:
+      approved:
+        description: "True only after the configured GitHub Environment approval completes"
+        value: ${{ jobs.human-approval.outputs.approved }}
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  verify-approval-context:
+    name: Verify recovery evidence before approval
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      candidate_id: ${{ steps.verify.outputs.candidate_id }}
+      patch_sha256: ${{ steps.verify.outputs.patch_sha256 }}
+    steps:
+      - name: Download validated recovery context
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.approval_context_artifact }}
+          path: approval-context
+
+      - name: Verify approval context and evidence
+        id: verify
+        shell: bash
+        env:
+          APPROVAL_STAGE: ${{ inputs.approval_stage }}
+          EXPECTED_REPOSITORY: ${{ inputs.repository }}
+          EXPECTED_RUN_ID: ${{ inputs.source_run_id }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+          EXPECTED_SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          set -euo pipefail
+
+          CONTEXT="approval-context/approval-context.json"
+          if [[ ! -s "$CONTEXT" ]]; then
+            echo "::error::approval-context.json is missing or empty."
+            exit 1
+          fi
+
+          if [[ "$APPROVAL_STAGE" != "remediation" && "$APPROVAL_STAGE" != "commit" ]]; then
+            echo "::error::approval_stage must be 'remediation' or 'commit'."
+            exit 1
+          fi
+
+          jq -e \
+            --arg repository "$EXPECTED_REPOSITORY" \
+            --arg run_id "$EXPECTED_RUN_ID" \
+            --arg sha "$EXPECTED_SOURCE_SHA" \
+            --arg branch "$EXPECTED_SOURCE_BRANCH" \
+            --arg stage "$APPROVAL_STAGE" '
+              .schema_version == 1
+              and .source.repository == $repository
+              and ((.source.run_id | tostring) == $run_id)
+              and .source.sha == $sha
+              and .source.branch == $branch
+              and (.candidate.id | type == "string" and length > 0)
+              and (.patch.sha256 | type == "string" and test("^[0-9a-fA-F]{64}$"))
+              and .validation.status == "passed"
+              and (.validation.report_sha256 | type == "string" and test("^[0-9a-fA-F]{64}$"))
+              and (
+                if $stage == "commit" then
+                  .review.status == "approved"
+                  and (.review.report_sha256 | type == "string" and test("^[0-9a-fA-F]{64}$"))
+                else true end
+              )
+            ' "$CONTEXT" > /dev/null
+
+          # Verify the actual evidence files, not only the hash strings in the
+          # manifest. The artifact contract is documented in approval-policy.md.
+          verify_sha256() {
+            local file_path="$1"
+            local expected_sha256="$2"
+            local label="$3"
+            if [[ ! -s "$file_path" ]]; then
+              echo "::error::$label is missing or empty: $file_path"
+              exit 1
+            fi
+            local actual_sha256
+            actual_sha256=$(sha256sum "$file_path" | awk '{print $1}')
+            expected_sha256=$(printf '%s' "$expected_sha256" | tr '[:upper:]' '[:lower:]')
+            if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+              echo "::error::$label SHA-256 does not match approval-context.json."
+              exit 1
+            fi
+          }
+
+          PATCH_SHA256=$(jq -r '.patch.sha256' "$CONTEXT")
+          VALIDATION_SHA256=$(jq -r '.validation.report_sha256' "$CONTEXT")
+          verify_sha256 "approval-context/patch.diff" "$PATCH_SHA256" "Patch"
+          verify_sha256 "approval-context/validation-report.json" "$VALIDATION_SHA256" "Validation report"
+
+          if [[ "$APPROVAL_STAGE" == "commit" ]]; then
+            REVIEW_SHA256=$(jq -r '.review.report_sha256' "$CONTEXT")
+            verify_sha256 "approval-context/review-report.json" "$REVIEW_SHA256" "Review report"
+          fi
+
+          CANDIDATE_ID=$(jq -r '.candidate.id' "$CONTEXT")
+          echo "candidate_id=$CANDIDATE_ID" >> "$GITHUB_OUTPUT"
+          echo "patch_sha256=$PATCH_SHA256" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Recovery approval context verified"
+            echo ""
+            echo "- Stage: $APPROVAL_STAGE"
+            echo "- Candidate: $CANDIDATE_ID"
+            echo "- Source run: $EXPECTED_RUN_ID"
+            echo "- Source SHA: $EXPECTED_SOURCE_SHA"
+            echo "- Patch SHA-256: $PATCH_SHA256"
+            echo "- Build/test validation: passed"
+            if [[ "$APPROVAL_STAGE" == "commit" ]]; then
+              echo "- Patch review: approved"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  human-approval:
+    name: ${{ inputs.approval_stage == 'remediation' && 'First approval - remediation' || 'Second approval - commit/push' }}
+    needs: verify-approval-context
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment:
+      name: ${{ inputs.approval_stage == 'remediation' && 'remediation-approval' || 'remediation-commit-approval' }}
+    outputs:
+      approved: ${{ steps.mark-approved.outputs.approved }}
+    steps:
+      - name: Record environment approval completion
+        id: mark-approved
+        shell: bash
+        env:
+          APPROVAL_STAGE: ${{ inputs.approval_stage }}
+          CANDIDATE_ID: ${{ needs.verify-approval-context.outputs.candidate_id }}
+          PATCH_SHA256: ${{ needs.verify-approval-context.outputs.patch_sha256 }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          echo "approved=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Human approval gate passed"
+            echo ""
+            echo "- Stage: $APPROVAL_STAGE"
+            echo "- Candidate: $CANDIDATE_ID"
+            echo "- Source run: $SOURCE_RUN_ID"
+            echo "- Source SHA: $SOURCE_SHA"
+            echo "- Patch SHA-256: $PATCH_SHA256"
+            if [[ "$APPROVAL_STAGE" == "remediation" ]]; then
+              echo "- Next permitted stage: controlled remediation publication/review workflow"
+            else
+              echo "- Next permitted stage: controlled commit/push workflow"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+  approval-watchdog:
+    name: Enforce approval deadline and verify reviewer decision
+    needs: verify-approval-context
+    runs-on: ubuntu-latest
+    permissions:
+      contents: none
+      actions: write
+    steps:
+      - name: Monitor GitHub Environment approval
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ inputs.repository }}
+          RUN_ID: ${{ github.run_id }}
+          APPROVAL_STAGE: ${{ inputs.approval_stage }}
+          APPROVAL_TIMEOUT_MINUTES: ${{ inputs.approval_timeout_minutes }}
+          APPROVAL_JOB_NAME: ${{ inputs.approval_stage == 'remediation' && 'First approval - remediation' || 'Second approval - commit/push' }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$APPROVAL_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] \
+            || (( APPROVAL_TIMEOUT_MINUTES > 350 )); then
+            echo "::error::approval_timeout_minutes must be between 1 and 350."
+            exit 1
+          fi
+
+          if [[ "$APPROVAL_STAGE" == "remediation" ]]; then
+            ENVIRONMENT_NAME="remediation-approval"
+          elif [[ "$APPROVAL_STAGE" == "commit" ]]; then
+            ENVIRONMENT_NAME="remediation-commit-approval"
+          else
+            echo "::error::Invalid approval stage."
+            exit 1
+          fi
+
+          MAX_WAIT_SECONDS=$((APPROVAL_TIMEOUT_MINUTES * 60))
+          STARTED_AT=$(date +%s)
+          MISCONFIGURED_GATE_STARTED_AT=""
+
+          cancel_workflow() {
+            local reason="$1"
+            {
+              echo "## Recovery approval gate cancelled"
+              echo ""
+              echo "$reason"
+              echo "No publishing action is authorized."
+            } >> "$GITHUB_STEP_SUMMARY"
+            gh api --method POST \
+              "repos/${REPOSITORY}/actions/runs/${RUN_ID}/cancel" >/dev/null || true
+          }
+
+          while true; do
+            APPROVALS=$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}/approvals")
+            REVIEW=$(jq -c --arg env "$ENVIRONMENT_NAME" '
+              [ .[]?
+                | select(any(.environments[]?; ((.name // "") | ascii_downcase) == ($env | ascii_downcase)))
+              ] | last // empty
+            ' <<< "$APPROVALS")
+
+            if [[ -n "$REVIEW" ]]; then
+              REVIEW_STATE=$(jq -r '.state // "unknown"' <<< "$REVIEW")
+              REVIEWER=$(jq -r '.user.login // "unknown"' <<< "$REVIEW")
+              if [[ "$REVIEW_STATE" == "approved" ]]; then
+                {
+                  echo "## Recovery approval verified"
+                  echo ""
+                  echo "- Stage: $APPROVAL_STAGE"
+                  echo "- Environment: $ENVIRONMENT_NAME"
+                  echo "- Reviewer: $REVIEWER"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              if [[ "$REVIEW_STATE" == "rejected" ]]; then
+                cancel_workflow "The approval for '$ENVIRONMENT_NAME' was rejected by $REVIEWER."
+                echo "::error::Recovery approval was rejected."
+                exit 1
+              fi
+            fi
+
+            JOBS=$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}/jobs" -F per_page=100)
+            APPROVAL_JOB=$(jq -c --arg name "$APPROVAL_JOB_NAME" '
+              [ .jobs[]? | select((.name // "") | contains($name)) ] | last // empty
+            ' <<< "$JOBS")
+
+            JOB_STATUS="not_found"
+            JOB_CONCLUSION=""
+            if [[ -n "$APPROVAL_JOB" ]]; then
+              JOB_STATUS=$(jq -r '.status // "unknown"' <<< "$APPROVAL_JOB")
+              JOB_CONCLUSION=$(jq -r '.conclusion // ""' <<< "$APPROVAL_JOB")
+            fi
+
+            if [[ "$JOB_STATUS" == "completed" && "$JOB_CONCLUSION" != "success" ]]; then
+              echo "::error::Approval job completed without approval: $JOB_CONCLUSION"
+              exit 1
+            fi
+
+            if [[ "$JOB_STATUS" == "in_progress" \
+              || ( "$JOB_STATUS" == "completed" && "$JOB_CONCLUSION" == "success" ) ]]; then
+              if [[ -z "$MISCONFIGURED_GATE_STARTED_AT" ]]; then
+                MISCONFIGURED_GATE_STARTED_AT=$(date +%s)
+              fi
+              MISCONFIGURED_ELAPSED=$(( $(date +%s) - MISCONFIGURED_GATE_STARTED_AT ))
+              if (( MISCONFIGURED_ELAPSED >= 60 )); then
+                cancel_workflow "The environment job started without a verifiable GitHub approval record. Check required reviewers for '$ENVIRONMENT_NAME'."
+                echo "::error::Environment approval could not be verified; failing closed."
+                exit 1
+              fi
+            else
+              MISCONFIGURED_GATE_STARTED_AT=""
+            fi
+
+            NOW=$(date +%s)
+            ELAPSED=$((NOW - STARTED_AT))
+            REMAINING=$((MAX_WAIT_SECONDS - ELAPSED))
+            echo "Approval stage=$APPROVAL_STAGE environment=$ENVIRONMENT_NAME elapsed=${ELAPSED}s remaining=${REMAINING}s job_status=$JOB_STATUS"
+            if (( ELAPSED >= MAX_WAIT_SECONDS )); then
+              cancel_workflow "No approved review record was received for '$ENVIRONMENT_NAME' within ${APPROVAL_TIMEOUT_MINUTES} minutes."
+              echo "::error::Recovery approval deadline expired."
+              exit 1
+            fi
+            sleep 15
+          done
