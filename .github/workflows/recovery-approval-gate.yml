@@ -81,6 +81,12 @@ jobs:
             exit 1
           fi
 
+          PATCH_FILE="approval-context/patch.diff"
+          VALIDATION_REPORT="approval-context/validation-report.json"
+          [[ ! -L "$CONTEXT" && -s "$CONTEXT" ]] || { echo "::error::approval-context.json must be a regular non-symlink file."; exit 1; }
+          [[ ! -L "$PATCH_FILE" && -s "$PATCH_FILE" ]] || { echo "::error::patch.diff must be a regular non-symlink file."; exit 1; }
+          [[ ! -L "$VALIDATION_REPORT" && -s "$VALIDATION_REPORT" ]] || { echo "::error::validation-report.json must be a regular non-symlink file."; exit 1; }
+
           jq -e \
             --arg repository "$EXPECTED_REPOSITORY" \
             --arg run_id "$EXPECTED_RUN_ID" \
@@ -93,47 +99,85 @@ jobs:
               and .source.sha == $sha
               and .source.branch == $branch
               and (.candidate.id | type == "string" and length > 0)
-              and (.patch.sha256 | type == "string" and test("^[0-9a-fA-F]{64}$"))
+              and .candidate.recipe_id == "frontend_title_mismatch_v2"
+              and (.patch.sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+              and .patch.file == "patch.diff"
               and .validation.status == "passed"
-              and (.validation.report_sha256 | type == "string" and test("^[0-9a-fA-F]{64}$"))
+              and .validation.report_file == "validation-report.json"
+              and (.validation.report_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
               and (
                 if $stage == "commit" then
                   .review.status == "approved"
-                  and (.review.report_sha256 | type == "string" and test("^[0-9a-fA-F]{64}$"))
+                  and .review.report_file == "review-report.json"
+                  and (.review.report_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
                 else true end
               )
             ' "$CONTEXT" > /dev/null
 
-          # Verify the actual evidence files, not only the hash strings in the
-          # manifest. The artifact contract is documented in approval-policy.md.
-          verify_sha256() {
-            local file_path="$1"
-            local expected_sha256="$2"
-            local label="$3"
-            if [[ ! -s "$file_path" ]]; then
-              echo "::error::$label is missing or empty: $file_path"
-              exit 1
-            fi
-            local actual_sha256
-            actual_sha256=$(sha256sum "$file_path" | awk '{print $1}')
-            expected_sha256=$(printf '%s' "$expected_sha256" | tr '[:upper:]' '[:lower:]')
-            if [[ "$actual_sha256" != "$expected_sha256" ]]; then
-              echo "::error::$label SHA-256 does not match approval-context.json."
-              exit 1
-            fi
-          }
-
+          CANDIDATE_ID=$(jq -r '.candidate.id' "$CONTEXT")
           PATCH_SHA256=$(jq -r '.patch.sha256' "$CONTEXT")
           VALIDATION_SHA256=$(jq -r '.validation.report_sha256' "$CONTEXT")
-          verify_sha256 "approval-context/patch.diff" "$PATCH_SHA256" "Patch"
-          verify_sha256 "approval-context/validation-report.json" "$VALIDATION_SHA256" "Validation report"
+          ACTUAL_PATCH_SHA256=$(sha256sum "$PATCH_FILE" | awk '{print $1}')
+          ACTUAL_VALIDATION_SHA256=$(sha256sum "$VALIDATION_REPORT" | awk '{print $1}')
+          [[ "$ACTUAL_PATCH_SHA256" == "$PATCH_SHA256" ]] || { echo "::error::Patch file SHA-256 mismatch."; exit 1; }
+          [[ "$ACTUAL_VALIDATION_SHA256" == "$VALIDATION_SHA256" ]] || { echo "::error::Validation report SHA-256 mismatch."; exit 1; }
+          jq -e \
+            --arg repository "$EXPECTED_REPOSITORY" \
+            --arg run_id "$EXPECTED_RUN_ID" \
+            --arg sha "$EXPECTED_SOURCE_SHA" \
+            --arg branch "$EXPECTED_SOURCE_BRANCH" '
+              .schema_version == 1
+              and .status == "passed"
+              and .recipe_id == "frontend_title_mismatch_v2"
+              and .source.repository == $repository
+              and ((.source.run_id | tostring) == $run_id)
+              and .source.sha == $sha
+              and .source.branch == $branch
+              and (.validation | type == "array" and length == 2
+                   and .[0].command == "npm test" and .[0].passed == true
+                   and .[1].command == "npm run build" and .[1].passed == true)
+              and (.changed_files | type == "array" and length > 0
+                   and all(.[]; . as $path | ([
+                     "frontend/src/index.html",
+                     "frontend/test/app.test.js",
+                     "frontend/test/known-issue-demo.test.js"
+                   ] | index($path) != null)))
+            ' "$VALIDATION_REPORT" > /dev/null
 
           if [[ "$APPROVAL_STAGE" == "commit" ]]; then
+            REVIEW_REPORT="approval-context/review-report.json"
+            [[ ! -L "$REVIEW_REPORT" && -s "$REVIEW_REPORT" ]] || { echo "::error::review-report.json must be a regular non-symlink file."; exit 1; }
             REVIEW_SHA256=$(jq -r '.review.report_sha256' "$CONTEXT")
-            verify_sha256 "approval-context/review-report.json" "$REVIEW_SHA256" "Review report"
+            ACTUAL_REVIEW_SHA256=$(sha256sum "$REVIEW_REPORT" | awk '{print $1}')
+            [[ "$ACTUAL_REVIEW_SHA256" == "$REVIEW_SHA256" ]] || { echo "::error::Review report SHA-256 mismatch."; exit 1; }
+            jq -e \
+              --slurpfile validation "$VALIDATION_REPORT" \
+              --arg repository "$EXPECTED_REPOSITORY" \
+              --arg run_id "$EXPECTED_RUN_ID" \
+              --arg sha "$EXPECTED_SOURCE_SHA" \
+              --arg branch "$EXPECTED_SOURCE_BRANCH" \
+              --arg patch_sha "$PATCH_SHA256" '
+                .schema_version == 1
+                and .status == "approved"
+                and .recipe_id == "frontend_title_mismatch_v2"
+                and .source.repository == $repository
+                and ((.source.run_id | tostring) == $run_id)
+                and .source.sha == $sha
+                and .source.branch == $branch
+                and .patch_sha256 == $patch_sha
+                and .policy_checks.allowlisted_paths_only == true
+                and .policy_checks.source_sha_matches == true
+                and .policy_checks.patch_sha256_matches == true
+                and .policy_checks.assertions_preserved == true
+                and .policy_checks.tests_not_skipped_or_focused == true
+                and .policy_checks.post_approval_validation_passed == true
+                and (.validation | type == "array" and length == 2
+                     and .[0].command == "npm test" and .[0].passed == true
+                     and .[1].command == "npm run build" and .[1].passed == true)
+                and (.changed_files | type == "array" and length > 0
+                     and (. | sort) == ($validation[0].changed_files | sort))
+              ' "$REVIEW_REPORT" > /dev/null
           fi
-
-          CANDIDATE_ID=$(jq -r '.candidate.id' "$CONTEXT")
           echo "candidate_id=$CANDIDATE_ID" >> "$GITHUB_OUTPUT"
           echo "patch_sha256=$PATCH_SHA256" >> "$GITHUB_OUTPUT"
 

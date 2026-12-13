@@ -221,10 +221,10 @@ jobs:
             echo "## Generic failure classification"
             echo ""
             echo "- Categories: $CATEGORIES"
-            echo "- Recovery knowledge resolver: not implemented yet"
-            echo "- Route: read-only AI investigation"
-            echo "- Human remediation approval: not requested"
-            echo "- Remediation / commit / push / CI retry: prohibited"
+            echo "- Generic classification does not authorize remediation"
+            echo "- Read-only AI investigation remains independent"
+            echo "- Separate allowlisted recovery resolver checks for one exact supported recipe"
+            echo "- Unsupported/unknown failures remain read-only; approval is requested only after isolated validation"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload generic classification report
@@ -478,50 +478,133 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  # ---------------------------------------------------------------------------
-  # FUTURE RECOVERY VALIDATION HOOK
-  # ---------------------------------------------------------------------------
-  # This job is intentionally disabled because the uploaded project currently
-  # implements generic classification and read-only AI investigation only.
-  # Replace this placeholder with the real candidate generation + isolated
-  # build/test validation job. Do not make it depend on the read-only AI job.
-  # It must upload approval-context.json, patch.diff and validation-report.json
-  # in the artifact named by context_artifact, then set approval_required=true.
   recovery-validation:
-    name: Recovery validation hook (disabled until implementation)
+    name: Prepare and validate an allowlisted recovery candidate
     needs: diagnose
-    if: ${{ false }}
+    if: >-
+      ${{
+        needs.diagnose.result == 'success'
+        && needs.diagnose.outputs.investigation_required == 'true'
+      }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
     outputs:
-      approval_required: ${{ steps.validation-contract.outputs.approval_required }}
-      context_artifact: ${{ steps.validation-contract.outputs.context_artifact }}
+      candidate_prepared: ${{ steps.publish-outputs.outputs.candidate_prepared }}
+      artifact_name: ${{ steps.publish-outputs.outputs.artifact_name }}
+      candidate_id: ${{ steps.publish-outputs.outputs.candidate_id }}
     steps:
-      - name: Keep recovery path disabled until validation exists
-        id: validation-contract
+      - name: Download generic classification report
+        uses: actions/download-artifact@v8
+        with:
+          name: failure-classification-${{ needs.diagnose.outputs.source_run_id }}
+          path: classification
+
+      - name: Checkout exact failed source commit in an isolated workspace
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ needs.diagnose.outputs.source_sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: source/cicd_recovery/pyproject.toml
+
+      - name: Install recovery lifecycle package
+        working-directory: source/cicd_recovery
         shell: bash
         run: |
           set -euo pipefail
-          echo "approval_required=false" >> "$GITHUB_OUTPUT"
-          echo "context_artifact=" >> "$GITHUB_OUTPUT"
-          echo "Recovery validation is not implemented. No approval was requested." >> "$GITHUB_STEP_SUMMARY"
+          python -m pip install --upgrade pip
+          python -m pip install .
 
-  # This is the actual hand-off from debug-frontend.yml to the approval
-  # orchestration workflow. It runs only after a real recovery-validation job
-  # succeeds and explicitly marks the candidate as requiring human approval.
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install frontend dependencies
+        working-directory: source/frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Resolve known recipe, prepare isolated patch and run validation
+        working-directory: source/cicd_recovery
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_RUN_ID: ${{ needs.diagnose.outputs.source_run_id }}
+          SOURCE_SHA: ${{ needs.diagnose.outputs.source_sha }}
+          SOURCE_BRANCH: ${{ needs.diagnose.outputs.source_branch }}
+        run: |
+          set -euo pipefail
+          mapfile -t REPORTS < <(find "$GITHUB_WORKSPACE/classification" -maxdepth 1 -type f -name '*.json' -print)
+          [[ "${#REPORTS[@]}" -eq 1 ]] || {
+            echo "::error::Expected exactly one generic classification report; found ${#REPORTS[@]}."
+            exit 1
+          }
+          python -m cicd_recovery.cli prepare-recovery \
+            --project-root "$GITHUB_WORKSPACE/source" \
+            --diagnosis-report "${REPORTS[0]}" \
+            --output-dir "$GITHUB_WORKSPACE/recovery-output" \
+            --repo "$REPOSITORY" \
+            --source-run-id "$SOURCE_RUN_ID" \
+            --source-sha "$SOURCE_SHA" \
+            --source-branch "$SOURCE_BRANCH"
+
+      - name: Publish recovery candidate outputs
+        id: publish-outputs
+        shell: bash
+        env:
+          SOURCE_RUN_ID: ${{ needs.diagnose.outputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          REPORT="$GITHUB_WORKSPACE/recovery-output/recovery-preparation.json"
+          [[ -s "$REPORT" ]] || { echo "::error::Recovery preparation report was not created."; exit 1; }
+          PREPARED=$(jq -r '.eligible // false' "$REPORT")
+          CANDIDATE_ID=$(jq -r '.candidate_id // ""' "$REPORT")
+          ARTIFACT_NAME="validated-recovery-context-${SOURCE_RUN_ID}"
+          echo "candidate_prepared=$PREPARED" >> "$GITHUB_OUTPUT"
+          echo "candidate_id=$CANDIDATE_ID" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Recovery candidate resolution"
+            echo ""
+            echo "- Eligible candidate: $PREPARED"
+            echo "- Candidate ID: ${CANDIDATE_ID:-none}"
+            if [[ "$PREPARED" != "true" ]]; then
+              echo "- Route: remain on the read-only classification/AI investigation path"
+              echo "- Approval: not requested"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload validated recovery candidate and approval context
+        if: ${{ steps.publish-outputs.outputs.candidate_prepared == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: validated-recovery-context-${{ needs.diagnose.outputs.source_run_id }}
+          path: recovery-output/artifact/
+          if-no-files-found: error
+          retention-days: 1
+
   recovery-approval-integration:
-    name: Start recovery approval after validation
+    name: Run two-stage recovery approval lifecycle
     needs:
       - diagnose
       - recovery-validation
     if: >-
       ${{
         needs.diagnose.result == 'success'
-        && needs.recovery-validation.result == 'success'
-        && needs.recovery-validation.outputs.approval_required == 'true'
-        && needs.recovery-validation.outputs.context_artifact != ''
+        && needs['recovery-validation'].result == 'success'
+        && needs['recovery-validation'].outputs.candidate_prepared == 'true'
       }}
     uses: ./.github/workflows/recovery-approval-integration.yml
     with:
@@ -529,10 +612,8 @@ jobs:
       source_run_id: ${{ needs.diagnose.outputs.source_run_id }}
       source_sha: ${{ needs.diagnose.outputs.source_sha }}
       source_branch: ${{ needs.diagnose.outputs.source_branch }}
-      validated_context_artifact: ${{ needs.recovery-validation.outputs.context_artifact }}
+      validated_context_artifact: ${{ needs['recovery-validation'].outputs.artifact_name }}
       approval_timeout_minutes: 30
-    # The called workflow's job-level permissions are narrower. This is the
-    # maximum permission envelope required for its future publisher job.
     permissions:
       contents: write
       actions: write

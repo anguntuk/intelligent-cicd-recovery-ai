@@ -16,6 +16,12 @@ from cicd_recovery.classification.classifier import (
 )
 from cicd_recovery.classification.rule_loader import load_generic_rules
 from cicd_recovery.integrations.github.github_api import GitHubActionsClient, GitHubApiError
+from cicd_recovery.recovery.lifecycle import (
+    RecoveryNotApplicable,
+    RecoveryValidationError,
+    prepare_recovery_candidate,
+    review_recovery_candidate,
+)
 
 
 def find_project_root(start: Path | None = None) -> Path:
@@ -65,7 +71,7 @@ def _print_report_summary(report: dict[str, Any]) -> None:
             f"Workflow   : {run.get('name')}\n"
             f"Conclusion : {run.get('conclusion')}"
         )
-    print(f"Recovery execution: {report.get('recovery_enabled', False)}")
+    print("Recovery authorization: none (generic classification does not authorize a fix)")
     analyses = report.get("analyses", [])
     if not analyses:
         print("\nNo failed jobs were found to classify.")
@@ -127,7 +133,7 @@ def _append_github_step_summary(report: dict[str, Any]) -> None:
             f"- **Confidence:** `{result.get('confidence', 'unknown')}`",
             f"- **Matched generic rules:** {', '.join(result.get('matched_rule_ids', [])) or 'none'}",
             f"- **Normalized signals:** {signals}",
-            "- **Next route:** read-only AI investigation; no recovery knowledge resolver is connected yet.",
+            "- **Next route:** read-only AI investigation; the independent recovery resolver can only match a separately allowlisted exact recipe.",
             "",
             "#### Sanitized log excerpt",
             "",
@@ -337,6 +343,55 @@ def command_diagnose_github(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def command_prepare_recovery(args: argparse.Namespace) -> int:
+    """Resolve the exact known recipe, create an isolated patch, and validate it."""
+    try:
+        result = prepare_recovery_candidate(
+            args.project_root,
+            args.diagnosis_report,
+            args.output_dir,
+            repository=args.repo,
+            source_run_id=str(args.source_run_id),
+            source_sha=args.source_sha,
+            source_branch=args.source_branch,
+        )
+    except RecoveryValidationError as exc:
+        print(f"Recovery candidate validation failed: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RecoveryNotApplicable) as exc:
+        print(f"Recovery candidate preparation failed: {exc}", file=sys.stderr)
+        return 2
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("eligible") is True:
+        print("\nCandidate validated in an isolated workspace; no approval or repository write was performed.")
+    else:
+        print(f"\nNo supported recovery candidate: {result.get('message', 'not applicable')}")
+        print("The failure remains on the read-only investigation path.")
+    return 0
+
+
+def command_review_recovery(args: argparse.Namespace) -> int:
+    """Reapply a validated candidate after first approval and produce review evidence."""
+    try:
+        result = review_recovery_candidate(
+            args.project_root,
+            args.validated_artifact_dir,
+            args.output_dir,
+            repository=args.repo,
+            source_run_id=str(args.source_run_id),
+            source_sha=args.source_sha,
+            source_branch=args.source_branch,
+        )
+    except (OSError, ValueError, RecoveryNotApplicable, RecoveryValidationError) as exc:
+        print(f"Recovery patch review failed closed: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print("\nPatch review passed; commit/push remain blocked pending the second approval.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cicd-recovery",
@@ -363,6 +418,33 @@ def build_parser() -> argparse.ArgumentParser:
     diagnose.add_argument("--require-feature-branch", action="store_true")
     diagnose.add_argument("--require-failure", action="store_true")
     diagnose.set_defaults(func=command_diagnose_github)
+
+
+    prepare = subparsers.add_parser(
+        "prepare-recovery",
+        help="Prepare and validate the one allowlisted frontend title-mismatch candidate",
+    )
+    prepare.add_argument("--project-root", required=True, type=Path)
+    prepare.add_argument("--diagnosis-report", required=True, type=Path)
+    prepare.add_argument("--output-dir", required=True, type=Path)
+    prepare.add_argument("--repo", required=True)
+    prepare.add_argument("--source-run-id", required=True)
+    prepare.add_argument("--source-sha", required=True)
+    prepare.add_argument("--source-branch", required=True)
+    prepare.set_defaults(func=command_prepare_recovery)
+
+    review = subparsers.add_parser(
+        "review-recovery",
+        help="Reapply and review a validated candidate after remediation approval",
+    )
+    review.add_argument("--project-root", required=True, type=Path)
+    review.add_argument("--validated-artifact-dir", required=True, type=Path)
+    review.add_argument("--output-dir", required=True, type=Path)
+    review.add_argument("--repo", required=True)
+    review.add_argument("--source-run-id", required=True)
+    review.add_argument("--source-sha", required=True)
+    review.add_argument("--source-branch", required=True)
+    review.set_defaults(func=command_review_recovery)
 
     fixture = subparsers.add_parser(
         "diagnose-fixture",

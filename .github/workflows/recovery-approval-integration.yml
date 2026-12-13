@@ -8,29 +8,27 @@ on:
         required: true
         type: string
       source_run_id:
-        description: Original failed CI run ID
+        description: Original failed Frontend CI run ID
         required: true
         type: string
       source_sha:
-        description: Exact source commit SHA from the failed CI run
+        description: Exact source SHA that failed CI
         required: true
         type: string
       source_branch:
-        description: Source branch from the failed CI run
+        description: Feature branch that owns the failed source commit
         required: true
         type: string
       validated_context_artifact:
-        description: Artifact containing the validated approval context and evidence
+        description: Artifact name created by recovery-validation
         required: true
         type: string
       approval_timeout_minutes:
-        description: Timeout for each approval gate
+        description: Timeout for each human approval gate
         required: false
         default: 30
         type: number
 
-# The caller grants the maximum envelope required by the future publisher.
-# Every job below declares its own narrower permissions.
 permissions:
   contents: write
   actions: write
@@ -51,37 +49,107 @@ jobs:
       contents: read
       actions: write
 
-  # Implement this job when recovery execution and patch-review capabilities
-  # are added. It must depend on the first approval, then produce the reviewed
-  # context artifact with the exact name used by commit-approval below.
-  # It must include approval-context.json, patch.diff, validation-report.json
-  # and review-report.json. This fail-closed placeholder prevents the second
-  # approval and publishing from running before patch review is implemented.
-  recovery-patch-review:
-    name: Recovery execution and patch review (not implemented)
+  recovery-execution-and-patch-review:
+    name: Execute approved recovery and review patch
     needs: remediation-approval
-    if: ${{ needs.remediation-approval.result == 'success' }}
+    if: ${{ needs['remediation-approval'].result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
     steps:
-      - name: Stop until recovery execution and patch review are implemented
+      - name: Download validated recovery candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.validated_context_artifact }}
+          path: validated-artifact
+
+      - name: Checkout exact failed source commit in an isolated workspace
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.source_sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify source revision
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SOURCE_SHA=$(git -C source rev-parse HEAD)
+          [[ "$ACTUAL_SOURCE_SHA" == "$EXPECTED_SOURCE_SHA" ]] || {
+            echo "::error::Source SHA mismatch before recovery execution."
+            exit 1
+          }
+          [[ -z "$(git -C source status --porcelain)" ]] || {
+            echo "::error::Source workspace is not clean."
+            exit 1
+          }
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: source/cicd_recovery/pyproject.toml
+
+      - name: Install recovery lifecycle package
+        working-directory: source/cicd_recovery
         shell: bash
         run: |
-          echo "::error::Recovery execution and patch review are not implemented. Commit approval is blocked."
-          exit 1
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install .
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install frontend dependencies
+        working-directory: source/frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Reapply candidate, revalidate and review patch
+        working-directory: source/cicd_recovery
+        shell: bash
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          set -euo pipefail
+          python -m cicd_recovery.cli review-recovery \
+            --project-root "$GITHUB_WORKSPACE/source" \
+            --validated-artifact-dir "$GITHUB_WORKSPACE/validated-artifact" \
+            --output-dir "$GITHUB_WORKSPACE/review-output" \
+            --repo "$REPOSITORY" \
+            --source-run-id "$SOURCE_RUN_ID" \
+            --source-sha "$SOURCE_SHA" \
+            --source-branch "$SOURCE_BRANCH"
+
+      - name: Upload reviewed recovery context
+        uses: actions/upload-artifact@v7
+        with:
+          name: reviewed-recovery-context-${{ inputs.source_run_id }}
+          path: review-output/reviewed-artifact/
+          if-no-files-found: error
+          retention-days: 1
 
   commit-approval:
-    name: Second approval - commit/push
+    name: Second approval - commit and push
     needs:
       - remediation-approval
-      - recovery-patch-review
+      - recovery-execution-and-patch-review
     if: >-
-      ${{
-        needs.remediation-approval.result == 'success'
-        && needs.recovery-patch-review.result == 'success'
-      }}
+      ${{ needs['remediation-approval'].result == 'success'
+          && needs['recovery-execution-and-patch-review'].result == 'success' }}
     uses: ./.github/workflows/recovery-approval-gate.yml
     with:
       approval_stage: commit
@@ -95,20 +163,270 @@ jobs:
       contents: read
       actions: write
 
-  # This job intentionally fails closed until the publisher is implemented.
-  # When implemented, verify source SHA and the actual patch hash before using
-  # a write-scoped credential. Keep write access isolated to this job only.
   controlled-publisher:
-    name: Controlled publisher (not implemented)
+    name: Publish approved recovery patch
     needs: commit-approval
-    if: ${{ needs.commit-approval.result == 'success' }}
+    if: ${{ needs['commit-approval'].result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       actions: read
+    outputs:
+      commit_sha: ${{ steps.publish.outputs.commit_sha }}
     steps:
-      - name: Stop until controlled publishing is implemented
+      - name: Download reviewed recovery artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: reviewed-recovery-context-${{ inputs.source_run_id }}
+          path: reviewed-artifact
+
+      - name: Checkout originating feature branch with write-scoped credential
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.source_branch }}
+          path: publish-source
+          fetch-depth: 0
+          persist-credentials: true
+          token: ${{ github.token }}
+
+      - name: Verify approved artifact, exact source and remote branch
+        id: publish
         shell: bash
+        env:
+          EXPECTED_REPOSITORY: ${{ inputs.repository }}
+          EXPECTED_RUN_ID: ${{ inputs.source_run_id }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+          EXPECTED_SOURCE_BRANCH: ${{ inputs.source_branch }}
         run: |
-          echo "::error::Controlled publishing is not implemented. No commit or push was performed."
+          set -euo pipefail
+          CONTEXT="reviewed-artifact/approval-context.json"
+          PATCH="reviewed-artifact/patch.diff"
+          VALIDATION="reviewed-artifact/validation-report.json"
+          REVIEW="reviewed-artifact/review-report.json"
+          for file in "$CONTEXT" "$PATCH" "$VALIDATION" "$REVIEW"; do
+            [[ ! -L "$file" && -s "$file" ]] || { echo "::error::Required reviewed evidence must be a regular non-symlink file: $file"; exit 1; }
+          done
+
+          [[ "$EXPECTED_SOURCE_BRANCH" == feature/* ]] || {
+            echo "::error::Publishing is restricted to feature/* branches."
+            exit 1
+          }
+          jq -e \
+            --arg repository "$EXPECTED_REPOSITORY" \
+            --arg run_id "$EXPECTED_RUN_ID" \
+            --arg sha "$EXPECTED_SOURCE_SHA" \
+            --arg branch "$EXPECTED_SOURCE_BRANCH" '
+              .schema_version == 1
+              and .source.repository == $repository
+              and ((.source.run_id | tostring) == $run_id)
+              and .source.sha == $sha
+              and .source.branch == $branch
+              and .candidate.recipe_id == "frontend_title_mismatch_v2"
+              and .validation.status == "passed"
+              and .review.status == "approved"
+            ' "$CONTEXT" > /dev/null
+
+          EXPECTED_PATCH_SHA=$(jq -r '.patch.sha256' "$CONTEXT")
+          EXPECTED_VALIDATION_SHA=$(jq -r '.validation.report_sha256' "$CONTEXT")
+          EXPECTED_REVIEW_SHA=$(jq -r '.review.report_sha256' "$CONTEXT")
+          [[ "$(sha256sum "$PATCH" | awk '{print $1}')" == "$EXPECTED_PATCH_SHA" ]] || {
+            echo "::error::Reviewed patch digest mismatch."
+            exit 1
+          }
+          [[ "$(sha256sum "$VALIDATION" | awk '{print $1}')" == "$EXPECTED_VALIDATION_SHA" ]] || {
+            echo "::error::Validation report digest mismatch."
+            exit 1
+          }
+          [[ "$(sha256sum "$REVIEW" | awk '{print $1}')" == "$EXPECTED_REVIEW_SHA" ]] || {
+            echo "::error::Review report digest mismatch."
+            exit 1
+          }
+          jq -e \
+            --arg repository "$EXPECTED_REPOSITORY" \
+            --arg run_id "$EXPECTED_RUN_ID" \
+            --arg sha "$EXPECTED_SOURCE_SHA" \
+            --arg branch "$EXPECTED_SOURCE_BRANCH" '
+              .schema_version == 1
+              and .status == "passed"
+              and .recipe_id == "frontend_title_mismatch_v2"
+              and .source.repository == $repository
+              and ((.source.run_id | tostring) == $run_id)
+              and .source.sha == $sha
+              and .source.branch == $branch
+              and (.validation | type == "array" and length == 2
+                   and .[0].command == "npm test" and .[0].passed == true
+                   and .[1].command == "npm run build" and .[1].passed == true)
+              and (.changed_files | type == "array" and length > 0
+                   and all(.[]; . as $path | ([
+                     "frontend/src/index.html",
+                     "frontend/test/app.test.js",
+                     "frontend/test/known-issue-demo.test.js"
+                   ] | index($path) != null)))
+            ' "$VALIDATION" > /dev/null
+          jq -e \
+            --slurpfile validation "$VALIDATION" \
+            --arg repository "$EXPECTED_REPOSITORY" \
+            --arg run_id "$EXPECTED_RUN_ID" \
+            --arg sha "$EXPECTED_SOURCE_SHA" \
+            --arg branch "$EXPECTED_SOURCE_BRANCH" \
+            --arg patch_sha "$EXPECTED_PATCH_SHA" '
+              .status == "approved"
+              and .recipe_id == "frontend_title_mismatch_v2"
+              and .source.repository == $repository
+              and ((.source.run_id | tostring) == $run_id)
+              and .source.sha == $sha
+              and .source.branch == $branch
+              and .patch_sha256 == $patch_sha
+              and .policy_checks.allowlisted_paths_only == true
+              and .policy_checks.source_sha_matches == true
+              and .policy_checks.patch_sha256_matches == true
+              and .policy_checks.assertions_preserved == true
+              and .policy_checks.tests_not_skipped_or_focused == true
+              and .policy_checks.post_approval_validation_passed == true
+              and (.validation | type == "array" and length == 2
+                   and .[0].command == "npm test" and .[0].passed == true
+                   and .[1].command == "npm run build" and .[1].passed == true)
+              and (.changed_files | type == "array" and length > 0
+                   and (. | sort) == ($validation[0].changed_files | sort))
+            ' "$REVIEW" > /dev/null
+
+          SOURCE_DIR="publish-source"
+          ACTUAL_SOURCE_SHA=$(git -C "$SOURCE_DIR" rev-parse HEAD)
+          [[ "$ACTUAL_SOURCE_SHA" == "$EXPECTED_SOURCE_SHA" ]] || {
+            echo "::error::Checked-out branch no longer points to the approved source SHA."
+            exit 1
+          }
+          ACTUAL_BRANCH=$(git -C "$SOURCE_DIR" branch --show-current)
+          [[ "$ACTUAL_BRANCH" == "$EXPECTED_SOURCE_BRANCH" ]] || {
+            echo "::error::Checked-out branch does not match the approved source branch."
+            exit 1
+          }
+          [[ -z "$(git -C "$SOURCE_DIR" status --porcelain)" ]] || {
+            echo "::error::Publisher workspace must start clean."
+            exit 1
+          }
+          REMOTE_SHA=$(git -C "$SOURCE_DIR" ls-remote origin "refs/heads/$EXPECTED_SOURCE_BRANCH" | awk '{print $1}')
+          [[ "$REMOTE_SHA" == "$EXPECTED_SOURCE_SHA" ]] || {
+            echo "::error::Remote branch advanced after validation; refusing to publish a stale patch."
+            exit 1
+          }
+
+          for file in \
+            frontend/src/index.html \
+            frontend/test/app.test.js \
+            frontend/test/known-issue-demo.test.js; do
+            [[ ! -L "$SOURCE_DIR/$file" ]] || { echo "::error::Symlink not allowed: $file"; exit 1; }
+          done
+
+          git -C "$SOURCE_DIR" apply --check "$GITHUB_WORKSPACE/$PATCH"
+          git -C "$SOURCE_DIR" apply "$GITHUB_WORKSPACE/$PATCH"
+          git -C "$SOURCE_DIR" diff --check
+
+          jq -r '.changed_files[]' "$VALIDATION" | sort > expected-files.txt
+          git -C "$SOURCE_DIR" diff --name-only | sort > actual-files.txt
+          diff -u expected-files.txt actual-files.txt
+
+          git -C "$SOURCE_DIR" diff --binary -- \
+            frontend/src/index.html \
+            frontend/test/app.test.js \
+            frontend/test/known-issue-demo.test.js > applied.patch
+          [[ "$(sha256sum applied.patch | awk '{print $1}')" == "$EXPECTED_PATCH_SHA" ]] || {
+            echo "::error::Applied patch does not match the reviewed patch bytes."
+            exit 1
+          }
+
+          git -C "$SOURCE_DIR" config user.name "github-actions[bot]"
+          git -C "$SOURCE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$SOURCE_DIR" add -- \
+            frontend/src/index.html \
+            frontend/test/app.test.js \
+            frontend/test/known-issue-demo.test.js
+          git -C "$SOURCE_DIR" diff --cached --check
+          git -C "$SOURCE_DIR" commit -m "fix: apply approved CI recovery $EXPECTED_RUN_ID"
+          git -C "$SOURCE_DIR" push origin "HEAD:refs/heads/$EXPECTED_SOURCE_BRANCH"
+
+          COMMIT_SHA=$(git -C "$SOURCE_DIR" rev-parse HEAD)
+          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Approved recovery patch published"
+            echo ""
+            echo "- Candidate: $(jq -r '.candidate.id' "$CONTEXT")"
+            echo "- Source SHA: $EXPECTED_SOURCE_SHA"
+            echo "- Published SHA: $COMMIT_SHA"
+            echo "- Patch SHA-256: $EXPECTED_PATCH_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  post-recovery-ci:
+    name: Dispatch and verify post-recovery Frontend CI
+    needs: controlled-publisher
+    if: ${{ needs['controlled-publisher'].result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Dispatch Frontend CI for the approved commit and verify result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ inputs.repository }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          COMMIT_SHA: ${{ needs['controlled-publisher'].outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          [[ -n "$COMMIT_SHA" ]] || { echo "::error::Publisher did not return a commit SHA."; exit 1; }
+          STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          gh api --method POST \
+            "repos/${REPOSITORY}/actions/workflows/frontend-ci.yml/dispatches" \
+            -f ref="$SOURCE_BRANCH"
+
+          DEADLINE=$(( $(date +%s) + 1200 ))
+          MATCHING_RUN=""
+          while (( $(date +%s) < DEADLINE )); do
+            RUNS=$(gh api \
+              "repos/${REPOSITORY}/actions/workflows/frontend-ci.yml/runs" \
+              -f branch="$SOURCE_BRANCH" \
+              -f event=workflow_dispatch \
+              -F per_page=100)
+            MATCHING_RUN=$(jq -c \
+              --arg sha "$COMMIT_SHA" \
+              --arg branch "$SOURCE_BRANCH" \
+              --arg started "$STARTED_AT" '
+                [ .workflow_runs[]?
+                  | select(
+                      .event == "workflow_dispatch"
+                      and .head_branch == $branch
+                      and .head_sha == $sha
+                      and .created_at >= $started
+                    )
+                ] | sort_by(.created_at) | last // empty
+              ' <<< "$RUNS")
+
+            if [[ -n "$MATCHING_RUN" ]]; then
+              RUN_ID=$(jq -r '.id' <<< "$MATCHING_RUN")
+              STATUS=$(jq -r '.status // "unknown"' <<< "$MATCHING_RUN")
+              CONCLUSION=$(jq -r '.conclusion // ""' <<< "$MATCHING_RUN")
+              if [[ "$STATUS" == "completed" ]]; then
+                [[ "$CONCLUSION" == "success" ]] || {
+                  echo "::error::Post-recovery Frontend CI run $RUN_ID concluded $CONCLUSION."
+                  exit 1
+                }
+                echo "Verified successful post-recovery Frontend CI run: $RUN_ID"
+                {
+                  echo "## Post-recovery CI passed"
+                  echo ""
+                  echo "- Workflow run: [$RUN_ID](https://github.com/${REPOSITORY}/actions/runs/${RUN_ID})"
+                  echo "- Commit SHA: $COMMIT_SHA"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+            sleep 15
+          done
+
+          echo "::error::Timed out waiting for Frontend CI to complete for $COMMIT_SHA."
           exit 1
