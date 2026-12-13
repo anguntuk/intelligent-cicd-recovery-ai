@@ -1,0 +1,4 @@
+  File "app/main.py", line 14
+    if value ==
+               ^
+SyntaxError: invalid syntax

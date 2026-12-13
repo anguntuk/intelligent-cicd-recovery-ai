@@ -3,9 +3,9 @@ const path = require('node:path');
 
 const sourceDir = path.join(__dirname, '..', 'src');
 // TEMPORARY TEST: simulate an unknown frontend configuration failure
-const runtimeConfigPath = path.join(sourceDir, 'runtime-config.json');
+//const runtimeConfigPath = path.join(sourceDir, 'runtime-config.json');
 
-fs.readFileSync(runtimeConfigPath, 'utf8');
+//fs.readFileSync(runtimeConfigPath, 'utf8');
 
 const outputDir = path.join(__dirname, '..', 'dist');
 

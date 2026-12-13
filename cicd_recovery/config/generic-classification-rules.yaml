@@ -206,7 +206,6 @@ signals:
   - id: build.failed
     strength: medium
     patterns:
-      - '(?i)BUILD_FAILURE_INJECTED'
       - '(?i)build failed'
       - '(?i)build failure'
       - '(?i)failed to build'

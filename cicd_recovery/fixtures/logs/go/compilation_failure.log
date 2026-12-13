@@ -1,0 +1,2 @@
+# example.com/service
+./main.go:12:2: undefined: NewClient

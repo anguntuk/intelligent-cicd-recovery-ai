@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "intelligent-cicd-recovery-local"
 version = "0.3.0"
-description = "GitHub-hosted, deterministic GitHub Actions failure diagnosis prototype"
+description = "Language-independent CI/CD failure classification and read-only investigation platform"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
