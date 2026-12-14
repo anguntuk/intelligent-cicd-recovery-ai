@@ -63,12 +63,12 @@ def build_report(
     analyses: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Build a classification-only report with fail-closed recovery permissions."""
-    investigation_required = bool(analyses)
+    resolution_required = bool(analyses)
     return {
         "schema_version": 3,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": "generic_language_independent_failure_classification",
-        "ai_investigation": "separate_read_only_workflow_job",
+        "ai_investigation": "conditional_read_only_fallback_after_recovery_resolution",
         "recovery_enabled": False,
         "repository": repository,
         "workflow_run": {
@@ -89,9 +89,10 @@ def build_report(
         "failed_job_count": len(analyses),
         "analyses": analyses,
         "routing": {
-            # Until Knowledge Manager and shared playbook resolution are implemented,
-            # every failed job is eligible for read-only AI investigation.
-            "failure_investigation_required": investigation_required,
+            # Classification is not a final route decision. The separate recovery
+            # controller must check its exact recipe registry before AI is eligible.
+            "recovery_resolution_required": resolution_required,
+            "failure_investigation_required": False,
             "human_approval_required": False,
             "remediation_allowed": False,
             "commit_allowed": False,
@@ -99,10 +100,11 @@ def build_report(
             "ci_retry_allowed": False,
         },
         "limitations": [
-            "This report classifies failures; it does not establish a confirmed root cause.",
-            "No Knowledge Manager or shared recovery playbook resolver is connected yet.",
-            "All failed jobs are routed to separate read-only AI investigation while recovery knowledge is unavailable.",
-            "No remediation, validation command, approval request, workflow mutation, deployment, commit, push, or CI retry is performed.",
+            "This report classifies failures; it does not establish a confirmed root cause or final route.",
+            "A separate allowlisted local recovery recipe registry is checked after classification.",
+            "Read-only AI investigation is eligible only when recovery resolution reports no applicable recipe.",
+            "A matched recipe that fails validation stops fail-closed; it does not silently fall back to AI or approval.",
+            "No remediation authorization, approval, workflow mutation, deployment, commit, push, or CI retry is granted by classification.",
             "Technology-specific error signatures are normalized into shared language-independent signals.",
             "An unmatched failure is reported as unknown_failure rather than guessed.",
         ],

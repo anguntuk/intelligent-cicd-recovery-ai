@@ -38,8 +38,13 @@ def _load_failure_context(path: Path) -> tuple[dict[str, Any], list[dict[str, An
         raise ValueError("Classification report must contain a JSON object")
 
     routing = report.get("routing") or {}
+    resolution = report.get("recovery_resolution") or {}
+    if routing.get("recovery_resolution_required") is not False:
+        raise ValueError("Recovery resolution must finish before read-only investigation")
     if routing.get("failure_investigation_required") is not True:
-        raise ValueError("Classification report does not authorize read-only investigation")
+        raise ValueError("Recovery resolver did not route this failure to read-only investigation")
+    if resolution.get("disposition") != "investigation_required":
+        raise ValueError("Read-only investigation requires an explicit no-applicable-recipe decision")
     for field in ("human_approval_required", "remediation_allowed", "commit_allowed", "push_allowed", "ci_retry_allowed"):
         if routing.get(field) is not False:
             raise ValueError(f"Classification report must explicitly disable {field}")

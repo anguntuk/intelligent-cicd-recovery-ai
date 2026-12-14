@@ -605,6 +605,7 @@ def prepare_recovery_candidate(
         result = {
             "schema_version": 1,
             "status": "validated_pending_remediation_approval",
+            "disposition": "recoverable",
             "eligible": True,
             "recipe_id": RECIPE_ID,
             "candidate_id": candidate_id,
@@ -625,8 +626,9 @@ def prepare_recovery_candidate(
         result = {
             "schema_version": 1,
             "status": "not_applicable_read_only",
+            "disposition": "investigation_required",
             "eligible": False,
-            "recipe_id": RECIPE_ID,
+            "recipe_id": None,
             "message": str(exc),
             "commit_performed": False,
             "push_performed": False,

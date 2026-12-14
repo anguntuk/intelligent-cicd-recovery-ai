@@ -20,7 +20,7 @@ jobs:
     name: Classify failed Frontend CI run
     runs-on: ubuntu-latest
     outputs:
-      investigation_required: ${{ steps.classification.outputs.required }}
+      classification_completed: ${{ steps.classification.outputs.completed }}
       source_run_id: ${{ steps.gate.outputs.run_id }}
       source_sha: ${{ steps.gate.outputs.source_sha }}
       source_branch: ${{ steps.gate.outputs.source_branch }}
@@ -191,7 +191,7 @@ jobs:
             --generic-rules "$CICD_RECOVERY_GENERIC_RULES" \
             --output-dir "$GITHUB_WORKSPACE/controller/cicd_recovery/reports"
 
-      - name: Determine investigation requirement
+      - name: Validate generic classification report
         id: classification
         if: ${{ steps.gate.outputs.should_diagnose == 'true' }}
         shell: bash
@@ -206,7 +206,8 @@ jobs:
           jq -e '
             .schema_version == 3
             and (.analyses | length) > 0
-            and .routing.failure_investigation_required == true
+            and .routing.recovery_resolution_required == true
+            and .routing.failure_investigation_required == false
             and .routing.human_approval_required == false
             and .routing.remediation_allowed == false
             and .routing.commit_allowed == false
@@ -215,16 +216,16 @@ jobs:
             and all(.analyses[]; (.classification.category | type) == "string")
           ' "$REPORT" > /dev/null
           CATEGORIES=$(jq -r '[.analyses[].classification.category] | unique | join(", ")' "$REPORT")
-          echo "required=true" >> "$GITHUB_OUTPUT"
+          echo "completed=true" >> "$GITHUB_OUTPUT"
           {
             echo ""
             echo "## Generic failure classification"
             echo ""
             echo "- Categories: $CATEGORIES"
-            echo "- Generic classification does not authorize remediation"
-            echo "- Read-only AI investigation remains independent"
-            echo "- Separate allowlisted recovery resolver checks for one exact supported recipe"
-            echo "- Unsupported/unknown failures remain read-only; approval is requested only after isolated validation"
+            echo "- Classification does not decide whether AI or recovery should run"
+            echo "- The recovery controller is the next step and checks its exact recipe registry"
+            echo "- A validated matching recipe bypasses AI and proceeds to approval"
+            echo "- AI runs read-only only when no applicable recipe is found"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload generic classification report
@@ -237,12 +238,15 @@ jobs:
           retention-days: 7
 
   failure-triage:
-    name: Prepare classified failure evidence
-    needs: diagnose
+    name: Prepare classified failure evidence and resolved route
+    needs:
+      - diagnose
+      - recovery-validation
     if: >-
       ${{
         needs.diagnose.result == 'success'
-        && needs.diagnose.outputs.investigation_required == 'true'
+        && needs.diagnose.outputs.classification_completed == 'true'
+        && needs['recovery-validation'].result == 'success'
       }}
     runs-on: ubuntu-latest
     permissions:
@@ -255,7 +259,13 @@ jobs:
           name: failure-classification-${{ needs.diagnose.outputs.source_run_id }}
           path: classification
 
-      - name: Verify classification report and prepare triage summary
+      - name: Download recovery resolver decision
+        uses: actions/download-artifact@v8
+        with:
+          name: recovery-resolution-${{ needs.diagnose.outputs.source_run_id }}
+          path: recovery-resolution
+
+      - name: Verify classification and attach recovery resolution
         shell: bash
         env:
           REPOSITORY: ${{ github.repository }}
@@ -276,7 +286,8 @@ jobs:
               and ((.workflow_run.id | tostring) == $run_id)
               and .workflow_run.head_sha == $source_sha
               and .workflow_run.head_branch == $source_branch
-              and .routing.failure_investigation_required == true
+              and .routing.recovery_resolution_required == true
+              and .routing.failure_investigation_required == false
               and .routing.human_approval_required == false
               and .routing.remediation_allowed == false
               and .routing.commit_allowed == false
@@ -292,18 +303,51 @@ jobs:
           import json
           from pathlib import Path
 
-          report = json.loads(Path("triage/diagnosis.json").read_text(encoding="utf-8"))
+          report_path = Path("triage/diagnosis.json")
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          resolution_path = Path("recovery-resolution/recovery-preparation.json")
+          resolution = json.loads(resolution_path.read_text(encoding="utf-8"))
+          eligible = resolution.get("eligible") is True
+          disposition = "recoverable" if eligible else "investigation_required"
+          resolution_status = "matched_and_validated" if eligible else "no_applicable_recipe"
+
+          report["recovery_resolution"] = {
+              "status": resolution_status,
+              "disposition": disposition,
+              "recipe_id": resolution.get("recipe_id") if eligible else None,
+              "reason": None if eligible else resolution.get("message", "No applicable recovery recipe matched."),
+          }
+          report.setdefault("routing", {})["recovery_resolution_required"] = False
+          report["routing"]["failure_investigation_required"] = not eligible
+          report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
           run = report.get("workflow_run", {})
+          if eligible:
+              next_step = (
+                  f"Recovery recipe `{resolution.get('recipe_id')}` matched and passed isolated validation. "
+                  "Read-only AI investigation is skipped; continue to the first human approval."
+              )
+          else:
+              reason = resolution.get("message", "No applicable recovery recipe matched.")
+              next_step = (
+                  f"No applicable trusted recovery recipe was found ({reason}). "
+                  "Route to read-only AI investigation; no remediation or repository write is authorized."
+              )
+
           lines = [
               "# CI/CD Failure Classification and Engineering Triage", "",
               "> Classification is a generic signal-based result, not a confirmed root cause.",
-              "> No remediation, human recovery approval, commit, push, or CI retry is authorized.", "",
+              "> Recovery routing was decided by the allowlisted recipe resolver after classification.", "",
               "## Source context", "",
               f"- Repository: `{report.get('repository')}`",
               f"- Workflow run: `{run.get('id')}`",
               f"- Run URL: {run.get('html_url')}",
               f"- Branch: `{run.get('head_branch')}`",
               f"- Source SHA: `{run.get('head_sha')}`", "",
+              "## Recovery resolution", "",
+              f"- Disposition: `{disposition}`",
+              f"- Recipe: `{resolution.get('recipe_id') or 'none'}`",
+              f"- Reason: {resolution.get('message') or 'Exact recipe signature matched and validation passed.'}", "",
               "## Classified failures", "",
           ]
           for index, analysis in enumerate(report.get("analyses", []), 1):
@@ -330,11 +374,7 @@ jobs:
               else:
                   lines.append("> Not available.")
               lines.append("")
-          lines.extend([
-              "## Next step", "",
-              "The failure is routed to read-only AI investigation because repository knowledge and shared recovery playbooks are not implemented yet.",
-              "An engineer must confirm the root cause. This triage record does not authorize code changes or a retry.", "",
-          ])
+          lines.extend(["## Next step", "", next_step, ""])
           content = "\n".join(lines)
           Path("triage/triage-summary.md").write_text(content, encoding="utf-8")
           Path(__import__("os").environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8").write(content + "\n")
@@ -350,14 +390,16 @@ jobs:
           retention-days: 30
 
   failure-agent-investigation:
-    name: AI investigation of classified failures (read-only)
+    name: AI investigation when no recovery recipe applies (read-only)
     needs:
       - diagnose
+      - recovery-validation
       - failure-triage
     if: >-
       ${{
         needs.diagnose.result == 'success'
-        && needs.diagnose.outputs.investigation_required == 'true'
+        && needs['recovery-validation'].result == 'success'
+        && needs['recovery-validation'].outputs.recovery_disposition == 'investigation_required'
         && needs['failure-triage'].result == 'success'
       }}
     runs-on: ubuntu-latest
@@ -402,7 +444,10 @@ jobs:
               and ((.workflow_run.id | tostring) == $run_id)
               and .workflow_run.head_sha == $source_sha
               and .workflow_run.head_branch == $source_branch
+              and .routing.recovery_resolution_required == false
               and .routing.failure_investigation_required == true
+              and .recovery_resolution.disposition == "investigation_required"
+              and .recovery_resolution.status == "no_applicable_recipe"
               and .routing.remediation_allowed == false
               and .routing.commit_allowed == false
               and .routing.push_allowed == false
@@ -479,12 +524,12 @@ jobs:
           retention-days: 30
 
   recovery-validation:
-    name: Prepare and validate an allowlisted recovery candidate
+    name: Resolve and validate an allowlisted recovery candidate
     needs: diagnose
     if: >-
       ${{
         needs.diagnose.result == 'success'
-        && needs.diagnose.outputs.investigation_required == 'true'
+        && needs.diagnose.outputs.classification_completed == 'true'
       }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -493,6 +538,7 @@ jobs:
       actions: read
     outputs:
       candidate_prepared: ${{ steps.publish-outputs.outputs.candidate_prepared }}
+      recovery_disposition: ${{ steps.publish-outputs.outputs.recovery_disposition }}
       artifact_name: ${{ steps.publish-outputs.outputs.artifact_name }}
       candidate_id: ${{ steps.publish-outputs.outputs.candidate_id }}
     steps:
@@ -572,19 +618,53 @@ jobs:
           PREPARED=$(jq -r '.eligible // false' "$REPORT")
           CANDIDATE_ID=$(jq -r '.candidate_id // ""' "$REPORT")
           ARTIFACT_NAME="validated-recovery-context-${SOURCE_RUN_ID}"
+          if [[ "$PREPARED" == "true" ]]; then
+            jq -e '
+              .eligible == true
+              and .disposition == "recoverable"
+              and .status == "validated_pending_remediation_approval"
+              and .recipe_id == "frontend_title_mismatch_v2"
+              and (.candidate_id | type == "string" and length > 0)
+            ' "$REPORT" > /dev/null
+            DISPOSITION="recoverable"
+          else
+            jq -e '
+              .eligible == false
+              and .disposition == "investigation_required"
+              and .status == "not_applicable_read_only"
+              and .recipe_id == null
+            ' "$REPORT" > /dev/null
+            DISPOSITION="investigation_required"
+          fi
           echo "candidate_prepared=$PREPARED" >> "$GITHUB_OUTPUT"
+          echo "recovery_disposition=$DISPOSITION" >> "$GITHUB_OUTPUT"
           echo "candidate_id=$CANDIDATE_ID" >> "$GITHUB_OUTPUT"
           echo "artifact_name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
           {
-            echo "## Recovery candidate resolution"
+            echo "## Recovery resolver decision"
             echo ""
+            echo "- Disposition: $DISPOSITION"
             echo "- Eligible candidate: $PREPARED"
             echo "- Candidate ID: ${CANDIDATE_ID:-none}"
-            if [[ "$PREPARED" != "true" ]]; then
-              echo "- Route: remain on the read-only classification/AI investigation path"
+            if [[ "$DISPOSITION" == "investigation_required" ]]; then
+              REASON=$(jq -r '.message // "No applicable recipe matched."' "$REPORT")
+              echo "- Reason: $REASON"
+              echo "- Next route: read-only AI investigation"
               echo "- Approval: not requested"
+            else
+              echo "- Next route: recovery approval integration"
+              echo "- AI investigation: skipped because a validated recipe matched"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload recovery resolver decision
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: recovery-resolution-${{ needs.diagnose.outputs.source_run_id }}
+          path: recovery-output/recovery-preparation.json
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload validated recovery candidate and approval context
         if: ${{ steps.publish-outputs.outputs.candidate_prepared == 'true' }}

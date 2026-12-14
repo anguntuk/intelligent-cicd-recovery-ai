@@ -13,10 +13,12 @@ def test_debug_workflow_uses_only_generic_classification_rules():
     assert "--rules" not in content
 
 
-def test_debug_workflow_routes_failed_jobs_to_read_only_investigation():
+def test_debug_workflow_resolves_recovery_recipe_before_read_only_ai_fallback():
     content = WORKFLOW.read_text(encoding="utf-8")
-    assert "failure_investigation_required" in content
+    assert "recovery_resolution_required" in content
+    assert "recovery_disposition == 'investigation_required'" in content
     assert "failure-agent-investigation" in content
+    assert "recovery-validation" in content
     assert "unknown_failure == 'true'" not in content
     assert "remediation-approval:" not in content
     assert "remediation-execution:" not in content

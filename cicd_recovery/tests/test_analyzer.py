@@ -55,7 +55,8 @@ def test_unknown_failure_is_reported_without_remediation_authorization():
         jobs=[{"id": 456}],
         analyses=[analysis],
     )
-    assert report["routing"]["failure_investigation_required"] is True
+    assert report["routing"]["recovery_resolution_required"] is True
+    assert report["routing"]["failure_investigation_required"] is False
     assert report["routing"]["human_approval_required"] is False
     assert report["routing"]["remediation_allowed"] is False
     assert report["routing"]["commit_allowed"] is False
@@ -72,6 +73,7 @@ def test_report_records_selected_attempt_and_latest_attempt():
     )
     assert report["workflow_run"]["run_attempt"] == 1
     assert report["workflow_run"]["latest_run_attempt"] == 2
+    assert report["routing"]["recovery_resolution_required"] is False
     assert report["routing"]["failure_investigation_required"] is False
 
 
