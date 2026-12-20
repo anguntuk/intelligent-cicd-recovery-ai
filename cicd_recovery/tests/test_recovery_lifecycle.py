@@ -161,6 +161,33 @@ def test_prepare_candidate_creates_hashed_context_and_patch(tmp_path: Path) -> N
     assert result["ci_retry_triggered"] is False
 
 
+def test_dirty_workspace_is_blocked_and_never_routed_as_no_recipe(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    sha = _make_repo(source)
+    diagnosis = tmp_path / "diagnosis.json"
+    _diagnosis(diagnosis, sha)
+    (source / "untracked-build-output.txt").write_text("generated during dependency install")
+
+    result = prepare_recovery_candidate(
+        source,
+        diagnosis,
+        tmp_path / "output",
+        repository="sample/project",
+        source_run_id="12345",
+        source_sha=sha,
+        source_branch="feature/recovery-demo",
+        validation_runner=_passed_validation,
+    )
+
+    assert result["eligible"] is False
+    assert result["status"] == "blocked_workspace_precondition"
+    assert result["disposition"] == "blocked"
+    assert result["recipe_id"] == "frontend_title_mismatch_v2"
+    assert "must start clean" in result["message"]
+    assert not (tmp_path / "output/artifact/approval-context.json").exists()
+
+
 def test_unknown_or_different_failure_stays_read_only(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()

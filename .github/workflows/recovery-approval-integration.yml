@@ -115,6 +115,27 @@ jobs:
         working-directory: source/frontend
         run: npm ci --no-audit --no-fund
 
+      - name: Restore generated Python build metadata and verify clean source
+        working-directory: source
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          git restore --source="$SOURCE_SHA" -- cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/
+          rm -rf cicd_recovery/build/
+          ACTUAL_SOURCE_SHA=$(git rev-parse HEAD)
+          [[ "$ACTUAL_SOURCE_SHA" == "$SOURCE_SHA" ]] || {
+            echo "::error::Source SHA changed while preparing patch review."
+            exit 1
+          }
+          STATUS=$(git status --porcelain)
+          if [[ -n "$STATUS" ]]; then
+            echo "::error::Unexpected source workspace changes remain after dependency setup."
+            printf '%s\n' "$STATUS"
+            exit 1
+          fi
+
       - name: Reapply candidate, revalidate and review patch
         working-directory: source/cicd_recovery
         shell: bash

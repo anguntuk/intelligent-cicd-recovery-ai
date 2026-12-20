@@ -582,6 +582,29 @@ jobs:
         working-directory: source/frontend
         run: npm ci --no-audit --no-fund
 
+      - name: Restore generated Python build metadata and verify clean source
+        working-directory: source
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.diagnose.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          # pip install . updates setuptools-generated metadata inside the checkout.
+          # Restore only those generated files to the exact failed source commit.
+          git restore --source="$SOURCE_SHA" -- cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/
+          rm -rf cicd_recovery/build/
+          ACTUAL_SOURCE_SHA=$(git rev-parse HEAD)
+          [[ "$ACTUAL_SOURCE_SHA" == "$SOURCE_SHA" ]] || {
+            echo "::error::Source SHA changed while preparing recovery dependencies."
+            exit 1
+          }
+          STATUS=$(git status --porcelain)
+          if [[ -n "$STATUS" ]]; then
+            echo "::error::Unexpected source workspace changes remain after dependency setup."
+            printf '%s\n' "$STATUS"
+            exit 1
+          fi
+
       - name: Resolve known recipe, prepare isolated patch and run validation
         working-directory: source/cicd_recovery
         shell: bash

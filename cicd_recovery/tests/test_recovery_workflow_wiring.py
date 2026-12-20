@@ -99,3 +99,32 @@ def test_old_example_template_is_replaced_by_the_active_integration_workflow() -
     assert not (
         PROJECT_ROOT / "cicd_recovery/templates/workflows/recovery-approval-integration.example.yml"
     ).exists()
+
+
+def test_recovery_workflows_clean_build_side_effects_before_strict_workspace_check() -> None:
+    debug = _load_workflow("debug-frontend.yml")
+    recovery_steps = debug["jobs"]["recovery-validation"]["steps"]
+    debug_names = [step.get("name", "") for step in recovery_steps]
+    cleanup_name = "Restore generated Python build metadata and verify clean source"
+    assert debug_names.index("Install recovery lifecycle package") < debug_names.index(cleanup_name)
+    assert debug_names.index("Install frontend dependencies") < debug_names.index(cleanup_name)
+    assert debug_names.index(cleanup_name) < debug_names.index(
+        "Resolve known recipe, prepare isolated patch and run validation"
+    )
+    debug_cleanup = next(step["run"] for step in recovery_steps if step.get("name") == cleanup_name)
+    assert 'git restore --source="$SOURCE_SHA" -- cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/' in debug_cleanup
+    assert "rm -rf cicd_recovery/build/" in debug_cleanup
+    assert "git status --porcelain" in debug_cleanup
+
+    integration = _load_workflow("recovery-approval-integration.yml")
+    review_steps = integration["jobs"]["recovery-execution-and-patch-review"]["steps"]
+    review_names = [step.get("name", "") for step in review_steps]
+    assert review_names.index("Install recovery lifecycle package") < review_names.index(cleanup_name)
+    assert review_names.index("Install frontend dependencies") < review_names.index(cleanup_name)
+    assert review_names.index(cleanup_name) < review_names.index(
+        "Reapply candidate, revalidate and review patch"
+    )
+    review_cleanup = next(step["run"] for step in review_steps if step.get("name") == cleanup_name)
+    assert 'git restore --source="$SOURCE_SHA" -- cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/' in review_cleanup
+    assert "rm -rf cicd_recovery/build/" in review_cleanup
+    assert "git status --porcelain" in review_cleanup

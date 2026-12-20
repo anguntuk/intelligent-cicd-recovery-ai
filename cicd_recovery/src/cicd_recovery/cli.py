@@ -368,6 +368,14 @@ def command_prepare_recovery(args: argparse.Namespace) -> int:
     print(json.dumps(result, indent=2, ensure_ascii=False))
     if result.get("eligible") is True:
         print("\nCandidate validated in an isolated workspace; no approval or repository write was performed.")
+    elif result.get("disposition") == "blocked":
+        print(
+            f"\nRecovery resolution blocked by workspace precondition: "
+            f"{result.get('message', 'workspace is not safe')}",
+            file=sys.stderr,
+        )
+        print("AI fallback is not authorized for a workspace/precondition failure.", file=sys.stderr)
+        return 2
     else:
         print(f"\nNo supported recovery candidate: {result.get('message', 'not applicable')}")
         print("The failure remains on the read-only investigation path.")

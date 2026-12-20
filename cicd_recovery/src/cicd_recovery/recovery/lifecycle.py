@@ -65,6 +65,10 @@ class RecoveryValidationError(RuntimeError):
     """A supported candidate failed validation and must not reach approval."""
 
 
+class RecoveryWorkspaceError(RecoveryValidationError):
+    """The checked-out source workspace is not safe to use for recovery."""
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -265,22 +269,22 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
     if result.returncode != 0:
         message = (result.stderr or result.stdout or "git command failed").strip()
-        raise RecoveryNotApplicable(f"Git verification failed: {message[-2000:]}")
+        raise RecoveryWorkspaceError(f"Git verification failed: {message[-2000:]}")
     return result
 
 
 def _verify_checkout(root: Path, *, expected_sha: str, expected_branch: str | None = None) -> None:
     head = _git(root, "rev-parse", "HEAD").stdout.strip()
     if head != expected_sha:
-        raise RecoveryNotApplicable("Checked-out source commit does not match the failed CI SHA")
+        raise RecoveryWorkspaceError("Checked-out source commit does not match the failed CI SHA")
     if expected_branch:
         branch = _git(root, "branch", "--show-current").stdout.strip()
         # Detached checkouts are accepted only when the job explicitly checked out the source SHA.
         if branch and branch != expected_branch:
-            raise RecoveryNotApplicable("Checked-out branch does not match the failed source branch")
+            raise RecoveryWorkspaceError("Checked-out branch does not match the failed source branch")
     status = _git(root, "status", "--porcelain").stdout.strip()
     if status:
-        raise RecoveryNotApplicable("Recovery workspace must start clean")
+        raise RecoveryWorkspaceError("Recovery workspace must start clean")
 
 
 def _run_validations(root: Path) -> list[dict[str, Any]]:
@@ -619,6 +623,21 @@ def prepare_recovery_candidate(
         }
         _write_json(result_path, result)
         return result
+    except RecoveryWorkspaceError as exc:
+        _restore_original_files(root, originals)
+        report_obj = {
+            "schema_version": 1,
+            "status": "blocked_workspace_precondition",
+            "disposition": "blocked",
+            "eligible": False,
+            "recipe_id": RECIPE_ID,
+            "message": str(exc),
+            "commit_performed": False,
+            "push_performed": False,
+            "ci_retry_triggered": False,
+        }
+        _write_json(result_path, report_obj)
+        return report_obj
     except RecoveryValidationError:
         raise
     except RecoveryNotApplicable as exc:
