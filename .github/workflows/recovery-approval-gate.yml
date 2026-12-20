@@ -299,6 +299,7 @@ jobs:
           MAX_WAIT_SECONDS=$((APPROVAL_TIMEOUT_MINUTES * 60))
           STARTED_AT=$(date +%s)
           APPROVAL_RECORD_GRACE_STARTED_AT=""
+          APPROVAL_JOB_LOOKUP_STARTED_AT=""
 
           cancel_workflow() {
             local reason="$1"
@@ -320,15 +321,50 @@ jobs:
             JOBS=$(gh api --method GET \
               "repos/${REPOSITORY}/actions/runs/${RUN_ID}/jobs" \
               -F per_page=100)
-            APPROVAL_JOB=$(jq -c --arg name "$APPROVAL_JOB_NAME" '
-              [ .jobs[]? | select((.name // "") | contains($name)) ] | last // empty
+            # Reusable-workflow job names are fully qualified, for example:
+            #   Run two-stage recovery approval lifecycle / First approval - remediation / First approval - remediation
+            # Every child job also contains the reusable-workflow prefix. A broad
+            # `contains()` therefore matches the watchdog itself and can make it
+            # monitor its own in_progress status for the full 30-minute deadline.
+            # Match only the exact child-job name at the end of the qualified name.
+            MATCHED_APPROVAL_JOBS=$(jq -c --arg name "$APPROVAL_JOB_NAME" '
+              [ .jobs[]?
+                | select(
+                    ((.name // "") == $name)
+                    or ((.name // "") | endswith(" / " + $name))
+                  )
+              ]
             ' <<< "$JOBS")
+            MATCH_COUNT=$(jq 'length' <<< "$MATCHED_APPROVAL_JOBS")
+
+            if (( MATCH_COUNT > 1 )); then
+              echo "::error::Found $MATCH_COUNT jobs ending with '$APPROVAL_JOB_NAME'; refusing ambiguous approval monitoring."
+              jq -r '.[] | "- \(.name) [\(.status)/\(.conclusion // "") ]"' <<< "$MATCHED_APPROVAL_JOBS"
+              exit 1
+            fi
+
+            APPROVAL_JOB=""
+            if (( MATCH_COUNT == 1 )); then
+              APPROVAL_JOB=$(jq -c '.[0]' <<< "$MATCHED_APPROVAL_JOBS")
+              APPROVAL_JOB_LOOKUP_STARTED_AT=""
+            else
+              if [[ -z "$APPROVAL_JOB_LOOKUP_STARTED_AT" ]]; then
+                APPROVAL_JOB_LOOKUP_STARTED_AT=$(date +%s)
+              fi
+              LOOKUP_ELAPSED=$(( $(date +%s) - APPROVAL_JOB_LOOKUP_STARTED_AT ))
+              if (( LOOKUP_ELAPSED >= 120 )); then
+                echo "::error::Could not uniquely find the Environment-protected job ending with '$APPROVAL_JOB_NAME' after 120 seconds. Available jobs:"
+                jq -r '.jobs[]? | "- \(.name) [\(.status)/\(.conclusion // "") ]"' <<< "$JOBS"
+                exit 1
+              fi
+            fi
 
             JOB_STATUS="not_found"
             JOB_CONCLUSION=""
             if [[ -n "$APPROVAL_JOB" ]]; then
               JOB_STATUS=$(jq -r '.status // "unknown"' <<< "$APPROVAL_JOB")
               JOB_CONCLUSION=$(jq -r '.conclusion // ""' <<< "$APPROVAL_JOB")
+              echo "Matched approval job: $(jq -r '.name' <<< "$APPROVAL_JOB") [${JOB_STATUS}/${JOB_CONCLUSION}]"
             fi
 
             if [[ "$JOB_STATUS" == "completed" && "$JOB_CONCLUSION" != "success" ]]; then
