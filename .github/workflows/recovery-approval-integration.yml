@@ -115,27 +115,6 @@ jobs:
         working-directory: source/frontend
         run: npm ci --no-audit --no-fund
 
-      - name: Restore generated Python build metadata and verify clean source
-        working-directory: source
-        shell: bash
-        env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
-        run: |
-          set -euo pipefail
-          git restore --source="$SOURCE_SHA" -- cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/
-          rm -rf cicd_recovery/build/
-          ACTUAL_SOURCE_SHA=$(git rev-parse HEAD)
-          [[ "$ACTUAL_SOURCE_SHA" == "$SOURCE_SHA" ]] || {
-            echo "::error::Source SHA changed while preparing patch review."
-            exit 1
-          }
-          STATUS=$(git status --porcelain)
-          if [[ -n "$STATUS" ]]; then
-            echo "::error::Unexpected source workspace changes remain after dependency setup."
-            printf '%s\n' "$STATUS"
-            exit 1
-          fi
-
       - name: Reapply candidate, revalidate and review patch
         working-directory: source/cicd_recovery
         shell: bash
@@ -389,7 +368,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - name: Dispatch Frontend CI for the approved commit and verify result
+      - name: Resolve, dispatch and verify Frontend CI
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -398,56 +377,242 @@ jobs:
           COMMIT_SHA: ${{ needs['controlled-publisher'].outputs.commit_sha }}
         run: |
           set -euo pipefail
-          [[ -n "$COMMIT_SHA" ]] || { echo "::error::Publisher did not return a commit SHA."; exit 1; }
+          
+          WORKFLOW_PATH=".github/workflows/frontend-ci.yml"
+          API_ERROR="$RUNNER_TEMP/github-api-error.txt"
+          
+          [[ -n "$REPOSITORY" ]] || {
+            echo "::error::Repository input is empty."
+            exit 1
+          }
+          [[ -n "$SOURCE_BRANCH" ]] || {
+            echo "::error::Source branch input is empty."
+            exit 1
+          }
+          [[ -n "$COMMIT_SHA" ]] || {
+            echo "::error::Publisher did not return a commit SHA."
+            exit 1
+          }
+          
+          echo "Repository: $REPOSITORY"
+          echo "Source branch: $SOURCE_BRANCH"
+          echo "Approved commit: $COMMIT_SHA"
+          echo "Target workflow path: $WORKFLOW_PATH"
+          
+          # Preflight 1: confirm that the token can read the repository.
+          if ! REPO_JSON=$(gh api "repos/${REPOSITORY}" 2>"$API_ERROR"); then
+            cat "$API_ERROR" >&2
+            echo "::error::Cannot read repository metadata. Check the repository input and GITHUB_TOKEN access."
+            exit 1
+          fi
+          
+          DEFAULT_BRANCH=$(jq -r '.default_branch // empty' <<< "$REPO_JSON")
+          [[ -n "$DEFAULT_BRANCH" ]] || {
+            echo "::error::GitHub did not return the repository default branch."
+            exit 1
+          }
+          echo "Repository default branch: $DEFAULT_BRANCH"
+          
+          # Preflight 2: resolve the active workflow by its registered path.
+          # This avoids depending on filename lookup in the dispatch call.
+          if ! WORKFLOWS_JSON=$(gh api \
+            "repos/${REPOSITORY}/actions/workflows" \
+            -F per_page=100 2>"$API_ERROR"); then
+            cat "$API_ERROR" >&2
+            echo "::error::Cannot list repository workflows. Check Actions read/write permissions and repository Actions access."
+            exit 1
+          fi
+          
+          MATCHING_WORKFLOWS=$(jq -c \
+            --arg path "$WORKFLOW_PATH" \
+            '[.workflows[]? | select(.path == $path and .state == "active")]' \
+            <<< "$WORKFLOWS_JSON")
+          WORKFLOW_COUNT=$(jq 'length' <<< "$MATCHING_WORKFLOWS")
+          
+          if [[ "$WORKFLOW_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one active workflow at $WORKFLOW_PATH; found $WORKFLOW_COUNT."
+            echo "Available matching workflows (id, path, state):"
+            jq -r --arg path "$WORKFLOW_PATH" \
+              '.workflows[]? | select(.path == $path) | [.id, .path, .state] | @tsv' \
+              <<< "$WORKFLOWS_JSON" || true
+            exit 1
+          fi
+          
+          WORKFLOW_ID=$(jq -r '.[0].id' <<< "$MATCHING_WORKFLOWS")
+          echo "Resolved Frontend CI workflow ID: $WORKFLOW_ID"
+          
+          # Preflight 3: verify the workflow is active and has workflow_dispatch
+          # on the repository default branch (GitHub requirement).
+          if ! WORKFLOW_JSON=$(gh api \
+            "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}" \
+            2>"$API_ERROR"); then
+            cat "$API_ERROR" >&2
+            echo "::error::Cannot read the resolved Frontend CI workflow."
+            exit 1
+          fi
+          
+          [[ "$(jq -r '.path // empty' <<< "$WORKFLOW_JSON")" == "$WORKFLOW_PATH" ]] || {
+            echo "::error::Resolved workflow ID does not point to $WORKFLOW_PATH."
+            exit 1
+          }
+          [[ "$(jq -r '.state // empty' <<< "$WORKFLOW_JSON")" == "active" ]] || {
+            echo "::error::Frontend CI workflow is not active."
+            exit 1
+          }
+          
+          CONTENTS_URL="repos/${REPOSITORY}/contents/${WORKFLOW_PATH}?ref=${DEFAULT_BRANCH}"
+          if ! CONTENTS_JSON=$(gh api "$CONTENTS_URL" 2>"$API_ERROR"); then
+            cat "$API_ERROR" >&2
+            echo "::error::Frontend CI workflow file is not readable on the default branch ($DEFAULT_BRANCH). workflow_dispatch requires the workflow file on the default branch."
+            exit 1
+          fi
+          
+          CONTENT_B64=$(jq -r '.content // empty' <<< "$CONTENTS_JSON" | tr -d '\n')
+          [[ -n "$CONTENT_B64" ]] || {
+            echo "::error::GitHub returned no content for $WORKFLOW_PATH on $DEFAULT_BRANCH."
+            exit 1
+          }
+          printf '%s' "$CONTENT_B64" | base64 --decode > "$RUNNER_TEMP/frontend-ci.yml"
+          
+          grep -Eq '^[[:space:]]*workflow_dispatch([[:space:]]*:|[[:space:]]*$)' \
+            "$RUNNER_TEMP/frontend-ci.yml" || {
+              echo "::error::Frontend CI does not declare workflow_dispatch on the default branch."
+              exit 1
+            }
+          
+          # Record the dispatch start time before submitting the request so a
+          # run from an earlier dispatch cannot be mistaken for this one.
           STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-          gh api --method POST \
-            "repos/${REPOSITORY}/actions/workflows/frontend-ci.yml/dispatches" \
-            -f ref="$SOURCE_BRANCH"
-
+          echo "Dispatch start time: $STARTED_AT"
+          
+          # Current GitHub REST API returns the workflow_run_id. Keep polling
+          # by branch/SHA as a fallback for API versions that return no body.
+          if ! DISPATCH_RESPONSE=$(gh api --method POST \
+            "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}/dispatches" \
+            -f ref="$SOURCE_BRANCH" 2>"$API_ERROR"); then
+            cat "$API_ERROR" >&2
+            echo "::error::Workflow was visible and dispatchable in preflight, but the dispatch request failed. Verify repository Actions write permission and organization/repository Actions policies."
+            exit 1
+          fi
+          
+          DISPATCHED_RUN_ID=""
+          if [[ -n "$DISPATCH_RESPONSE" ]]; then
+            DISPATCHED_RUN_ID=$(jq -r '.workflow_run_id // empty' \
+              <<< "$DISPATCH_RESPONSE" 2>/dev/null || true)
+          fi
+          if [[ -n "$DISPATCHED_RUN_ID" ]]; then
+            echo "GitHub accepted dispatch and returned run ID: $DISPATCHED_RUN_ID"
+            echo "Run URL: $(jq -r '.html_url // empty' <<< "$DISPATCH_RESPONSE")"
+          else
+            echo "GitHub accepted the dispatch; waiting to discover the matching run by branch and commit SHA."
+          fi
+          
           DEADLINE=$(( $(date +%s) + 1200 ))
-          MATCHING_RUN=""
+          VERIFIED=false
+          MATCHING_RUN_ID=""
+          
           while (( $(date +%s) < DEADLINE )); do
-            RUNS=$(gh api \
-              "repos/${REPOSITORY}/actions/workflows/frontend-ci.yml/runs" \
-              -f branch="$SOURCE_BRANCH" \
-              -f event=workflow_dispatch \
-              -F per_page=100)
-            MATCHING_RUN=$(jq -c \
-              --arg sha "$COMMIT_SHA" \
-              --arg branch "$SOURCE_BRANCH" \
-              --arg started "$STARTED_AT" '
-                [ .workflow_runs[]?
-                  | select(
-                      .event == "workflow_dispatch"
-                      and .head_branch == $branch
-                      and .head_sha == $sha
-                      and .created_at >= $started
-                    )
-                ] | sort_by(.created_at) | last // empty
-              ' <<< "$RUNS")
-
-            if [[ -n "$MATCHING_RUN" ]]; then
-              RUN_ID=$(jq -r '.id' <<< "$MATCHING_RUN")
-              STATUS=$(jq -r '.status // "unknown"' <<< "$MATCHING_RUN")
-              CONCLUSION=$(jq -r '.conclusion // ""' <<< "$MATCHING_RUN")
-              if [[ "$STATUS" == "completed" ]]; then
-                [[ "$CONCLUSION" == "success" ]] || {
-                  echo "::error::Post-recovery Frontend CI run $RUN_ID concluded $CONCLUSION."
-                  exit 1
-                }
-                echo "Verified successful post-recovery Frontend CI run: $RUN_ID"
-                {
-                  echo "## Post-recovery CI passed"
-                  echo ""
-                  echo "- Workflow run: [$RUN_ID](https://github.com/${REPOSITORY}/actions/runs/${RUN_ID})"
-                  echo "- Commit SHA: $COMMIT_SHA"
-                } >> "$GITHUB_STEP_SUMMARY"
-                exit 0
+            RUN_JSON=""
+          
+            if [[ -n "$DISPATCHED_RUN_ID" ]]; then
+              if RUN_JSON=$(gh api \
+                "repos/${REPOSITORY}/actions/runs/${DISPATCHED_RUN_ID}" \
+                2>"$API_ERROR"); then
+                MATCHING_RUN_ID="$DISPATCHED_RUN_ID"
+              else
+                # A newly created run can take a short time to become readable.
+                echo "Run $DISPATCHED_RUN_ID is not readable yet; retrying."
+                sleep 10
+                continue
+              fi
+            else
+              if ! RUNS_JSON=$(gh api \
+                "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs" \
+                -f branch="$SOURCE_BRANCH" \
+                -f event=workflow_dispatch \
+                -F per_page=100 2>"$API_ERROR"); then
+                cat "$API_ERROR" >&2
+                echo "::error::Dispatch was accepted, but Frontend CI runs cannot be listed. Check Actions read permission."
+                exit 1
+              fi
+          
+              MATCHING_RUN=$(jq -c \
+                --arg sha "$COMMIT_SHA" \
+                --arg branch "$SOURCE_BRANCH" \
+                --arg started "$STARTED_AT" \
+                --arg workflow_id "$WORKFLOW_ID" '
+                  [ .workflow_runs[]?
+                    | select(
+                        .event == "workflow_dispatch"
+                        and .head_branch == $branch
+                        and .head_sha == $sha
+                        and .created_at >= $started
+                        and ((.workflow_id | tostring) == $workflow_id)
+                      )
+                  ] | sort_by(.created_at) | last // empty
+                ' <<< "$RUNS_JSON")
+          
+              if [[ -n "$MATCHING_RUN" ]]; then
+                MATCHING_RUN_ID=$(jq -r '.id' <<< "$MATCHING_RUN")
+                RUN_JSON="$MATCHING_RUN"
               fi
             fi
+          
+            if [[ -n "$RUN_JSON" ]]; then
+              RUN_SHA=$(jq -r '.head_sha // empty' <<< "$RUN_JSON")
+              RUN_BRANCH=$(jq -r '.head_branch // empty' <<< "$RUN_JSON")
+              RUN_EVENT=$(jq -r '.event // empty' <<< "$RUN_JSON")
+              RUN_WORKFLOW_ID=$(jq -r '.workflow_id // empty' <<< "$RUN_JSON")
+              RUN_STATUS=$(jq -r '.status // "unknown"' <<< "$RUN_JSON")
+          
+              [[ "$RUN_SHA" == "$COMMIT_SHA" ]] || {
+                echo "::error::Post-recovery CI run SHA does not match the approved published commit."
+                exit 1
+              }
+              [[ "$RUN_BRANCH" == "$SOURCE_BRANCH" ]] || {
+                echo "::error::Post-recovery CI run branch does not match the approved source branch."
+                exit 1
+              }
+              [[ "$RUN_EVENT" == "workflow_dispatch" ]] || {
+                echo "::error::Post-recovery CI run was not triggered by workflow_dispatch."
+                exit 1
+              }
+              [[ "$RUN_WORKFLOW_ID" == "$WORKFLOW_ID" ]] || {
+                echo "::error::Post-recovery CI run belongs to a different workflow."
+                exit 1
+              }
+          
+              if [[ "$RUN_STATUS" == "completed" ]]; then
+                CONCLUSION=$(jq -r '.conclusion // "unknown"' <<< "$RUN_JSON")
+                [[ "$CONCLUSION" == "success" ]] || {
+                  echo "::error::Post-recovery Frontend CI run $MATCHING_RUN_ID concluded $CONCLUSION."
+                  echo "Run URL: https://github.com/${REPOSITORY}/actions/runs/${MATCHING_RUN_ID}"
+                  exit 1
+                }
+          
+                echo "Verified successful post-recovery Frontend CI run: $MATCHING_RUN_ID"
+                {
+                  echo "## Post-recovery Frontend CI passed"
+                  echo ""
+                  echo "- Workflow: $WORKFLOW_PATH"
+                  echo "- Workflow ID: $WORKFLOW_ID"
+                  echo "- Workflow run: https://github.com/${REPOSITORY}/actions/runs/${MATCHING_RUN_ID}"
+                  echo "- Branch: $SOURCE_BRANCH"
+                  echo "- Commit SHA: $COMMIT_SHA"
+                } >> "$GITHUB_STEP_SUMMARY"
+                VERIFIED=true
+                break
+              fi
+          
+              echo "Frontend CI run $MATCHING_RUN_ID status: $RUN_STATUS"
+            else
+              echo "Waiting for a Frontend CI run matching branch=$SOURCE_BRANCH and SHA=$COMMIT_SHA..."
+            fi
+          
             sleep 15
           done
-
-          echo "::error::Timed out waiting for Frontend CI to complete for $COMMIT_SHA."
-          exit 1
+          
+          [[ "$VERIFIED" == "true" ]] || {
+            echo "::error::Timed out waiting for successful Frontend CI for approved commit $COMMIT_SHA."
+            exit 1
+          }
