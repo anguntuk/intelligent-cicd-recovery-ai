@@ -247,6 +247,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ inputs.repository }}
+          # In a reusable workflow, github.run_id is the caller's workflow run ID.
           RUN_ID: ${{ github.run_id }}
           APPROVAL_STAGE: ${{ inputs.approval_stage }}
           APPROVAL_TIMEOUT_MINUTES: ${{ inputs.approval_timeout_minutes }}
@@ -269,9 +270,35 @@ jobs:
             exit 1
           fi
 
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || {
+            echo "::error::Invalid caller workflow run ID: '$RUN_ID'."
+            exit 1
+          }
+          [[ "$REPOSITORY" =~ ^[^/]+/[^/]+$ ]] || {
+            echo "::error::Invalid repository input: '$REPOSITORY'."
+            exit 1
+          }
+
+          # Fail early with a useful error if the token cannot see the caller run.
+          RUN_INFO=$(gh api --method GET "repos/${REPOSITORY}/actions/runs/${RUN_ID}") || {
+            echo "::error::Cannot read caller workflow run ${RUN_ID} in ${REPOSITORY}. Check the caller job's GITHUB_TOKEN Actions: read permission and the run ID."
+            exit 1
+          }
+          API_RUN_ID=$(jq -r '.id // empty' <<< "$RUN_INFO")
+          API_REPOSITORY=$(jq -r '.repository.full_name // empty' <<< "$RUN_INFO")
+          [[ "$API_RUN_ID" == "$RUN_ID" ]] || {
+            echo "::error::GitHub returned run '$API_RUN_ID' while '$RUN_ID' was requested."
+            exit 1
+          }
+          [[ -z "$API_REPOSITORY" || "${API_REPOSITORY,,}" == "${REPOSITORY,,}" ]] || {
+            echo "::error::Run repository '$API_REPOSITORY' does not match '$REPOSITORY'."
+            exit 1
+          }
+          echo "Monitoring approval stage '$APPROVAL_STAGE' for caller run '$RUN_ID' in '$REPOSITORY'."
+
           MAX_WAIT_SECONDS=$((APPROVAL_TIMEOUT_MINUTES * 60))
           STARTED_AT=$(date +%s)
-          MISCONFIGURED_GATE_STARTED_AT=""
+          APPROVAL_RECORD_GRACE_STARTED_AT=""
 
           cancel_workflow() {
             local reason="$1"
@@ -282,38 +309,17 @@ jobs:
               echo "No publishing action is authorized."
             } >> "$GITHUB_STEP_SUMMARY"
             gh api --method POST \
-              "repos/${REPOSITORY}/actions/runs/${RUN_ID}/cancel" >/dev/null || true
+              "repos/${REPOSITORY}/actions/runs/${RUN_ID}/cancel" >/dev/null || \
+              echo "::warning::Could not cancel workflow run ${RUN_ID}; the approval job remains failed closed."
           }
 
           while true; do
-            APPROVALS=$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}/approvals")
-            REVIEW=$(jq -c --arg env "$ENVIRONMENT_NAME" '
-              [ .[]?
-                | select(any(.environments[]?; ((.name // "") | ascii_downcase) == ($env | ascii_downcase)))
-              ] | last // empty
-            ' <<< "$APPROVALS")
-
-            if [[ -n "$REVIEW" ]]; then
-              REVIEW_STATE=$(jq -r '.state // "unknown"' <<< "$REVIEW")
-              REVIEWER=$(jq -r '.user.login // "unknown"' <<< "$REVIEW")
-              if [[ "$REVIEW_STATE" == "approved" ]]; then
-                {
-                  echo "## Recovery approval verified"
-                  echo ""
-                  echo "- Stage: $APPROVAL_STAGE"
-                  echo "- Environment: $ENVIRONMENT_NAME"
-                  echo "- Reviewer: $REVIEWER"
-                } >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-              if [[ "$REVIEW_STATE" == "rejected" ]]; then
-                cancel_workflow "The approval for '$ENVIRONMENT_NAME' was rejected by $REVIEWER."
-                echo "::error::Recovery approval was rejected."
-                exit 1
-              fi
-            fi
-
-            JOBS=$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}/jobs" -F per_page=100)
+            # Check the Environment-protected job first. Do not query review history
+            # while the approval is still pending; GitHub may not have created a
+            # review-history record yet, which can surface as HTTP 404.
+            JOBS=$(gh api --method GET \
+              "repos/${REPOSITORY}/actions/runs/${RUN_ID}/jobs" \
+              -F per_page=100)
             APPROVAL_JOB=$(jq -c --arg name "$APPROVAL_JOB_NAME" '
               [ .jobs[]? | select((.name // "") | contains($name)) ] | last // empty
             ' <<< "$JOBS")
@@ -326,31 +332,77 @@ jobs:
             fi
 
             if [[ "$JOB_STATUS" == "completed" && "$JOB_CONCLUSION" != "success" ]]; then
-              echo "::error::Approval job completed without approval: $JOB_CONCLUSION"
+              echo "::error::Environment approval job completed without approval: $JOB_CONCLUSION"
               exit 1
             fi
 
-            if [[ "$JOB_STATUS" == "in_progress" \
-              || ( "$JOB_STATUS" == "completed" && "$JOB_CONCLUSION" == "success" ) ]]; then
-              if [[ -z "$MISCONFIGURED_GATE_STARTED_AT" ]]; then
-                MISCONFIGURED_GATE_STARTED_AT=$(date +%s)
+            if [[ "$JOB_STATUS" == "completed" && "$JOB_CONCLUSION" == "success" ]]; then
+              # The Environment job has passed. Now verify GitHub recorded the
+              # reviewer decision for the exact Environment on this run.
+              API_ERROR_FILE=$(mktemp)
+              set +e
+              APPROVALS=$(gh api --method GET \
+                "repos/${REPOSITORY}/actions/runs/${RUN_ID}/approvals" 2>"$API_ERROR_FILE")
+              APPROVALS_RC=$?
+              set -e
+
+              if (( APPROVALS_RC != 0 )); then
+                if grep -qiE 'HTTP 404|Not Found' "$API_ERROR_FILE"; then
+                  echo "::warning::Approval-history endpoint returned HTTP 404 after the Environment job succeeded; retrying briefly for GitHub record propagation."
+                else
+                  cat "$API_ERROR_FILE" >&2
+                  rm -f "$API_ERROR_FILE"
+                  echo "::error::Could not verify GitHub Environment approval history. No publishing action is authorized."
+                  exit 1
+                fi
+                rm -f "$API_ERROR_FILE"
+              else
+                rm -f "$API_ERROR_FILE"
+                REVIEW=$(jq -c --arg env "$ENVIRONMENT_NAME" '
+                  [ .[]?
+                    | select(any(.environments[]?; ((.name // "") | ascii_downcase) == ($env | ascii_downcase)))
+                  ] | last // empty
+                ' <<< "$APPROVALS")
+
+                if [[ -n "$REVIEW" ]]; then
+                  REVIEW_STATE=$(jq -r '.state // "unknown"' <<< "$REVIEW")
+                  REVIEWER=$(jq -r '.user.login // "unknown"' <<< "$REVIEW")
+                  if [[ "$REVIEW_STATE" == "approved" ]]; then
+                    {
+                      echo "## Recovery approval verified"
+                      echo ""
+                      echo "- Stage: $APPROVAL_STAGE"
+                      echo "- Environment: $ENVIRONMENT_NAME"
+                      echo "- Reviewer: $REVIEWER"
+                      echo "- Workflow run: $RUN_ID"
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    exit 0
+                  fi
+                  if [[ "$REVIEW_STATE" == "rejected" ]]; then
+                    cancel_workflow "The approval for '$ENVIRONMENT_NAME' was rejected by $REVIEWER."
+                    echo "::error::Recovery approval was rejected."
+                    exit 1
+                  fi
+                fi
+                echo "::warning::The Environment job succeeded, but no matching '$ENVIRONMENT_NAME' reviewer record is visible yet."
               fi
-              MISCONFIGURED_ELAPSED=$(( $(date +%s) - MISCONFIGURED_GATE_STARTED_AT ))
-              if (( MISCONFIGURED_ELAPSED >= 60 )); then
-                cancel_workflow "The environment job started without a verifiable GitHub approval record. Check required reviewers for '$ENVIRONMENT_NAME'."
-                echo "::error::Environment approval could not be verified; failing closed."
+
+              if [[ -z "$APPROVAL_RECORD_GRACE_STARTED_AT" ]]; then
+                APPROVAL_RECORD_GRACE_STARTED_AT=$(date +%s)
+              fi
+              RECORD_ELAPSED=$(( $(date +%s) - APPROVAL_RECORD_GRACE_STARTED_AT ))
+              if (( RECORD_ELAPSED >= 60 )); then
+                echo "::error::The Environment job succeeded but GitHub approval history for '$ENVIRONMENT_NAME' could not be verified within 60 seconds. Check required reviewers and Actions API access. Failing closed."
                 exit 1
               fi
-            else
-              MISCONFIGURED_GATE_STARTED_AT=""
             fi
 
             NOW=$(date +%s)
             ELAPSED=$((NOW - STARTED_AT))
             REMAINING=$((MAX_WAIT_SECONDS - ELAPSED))
-            echo "Approval stage=$APPROVAL_STAGE environment=$ENVIRONMENT_NAME elapsed=${ELAPSED}s remaining=${REMAINING}s job_status=$JOB_STATUS"
+            echo "Approval stage=$APPROVAL_STAGE environment=$ENVIRONMENT_NAME elapsed=${ELAPSED}s remaining=${REMAINING}s job_status=$JOB_STATUS job_conclusion=$JOB_CONCLUSION"
             if (( ELAPSED >= MAX_WAIT_SECONDS )); then
-              cancel_workflow "No approved review record was received for '$ENVIRONMENT_NAME' within ${APPROVAL_TIMEOUT_MINUTES} minutes."
+              cancel_workflow "No verified approval was received for '$ENVIRONMENT_NAME' within ${APPROVAL_TIMEOUT_MINUTES} minutes."
               echo "::error::Recovery approval deadline expired."
               exit 1
             fi
