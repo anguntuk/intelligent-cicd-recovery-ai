@@ -1,6 +1,6 @@
 # Intelligent CI/CD Failure Recovery
 
-A reusable CI/CD failure analysis platform. The current implementation focuses on a **language-independent generic failure classifier** and a **read-only AI investigation** for failed workflows. Recovery automation, the Knowledge Manager, and shared recovery playbooks are planned stages and are not enabled by this classification workflow.
+A reusable CI/CD failure analysis and bounded recovery platform. The implementation provides a **language-independent generic failure classifier**, a **read-only AI investigation** for unknown/unsupported failures, and one separately allowlisted frontend title-mismatch recovery recipe with validation, two human approvals, controlled publishing and post-recovery CI verification. A repository Knowledge Manager and shared recovery playbooks are not yet implemented.
 
 ## 1. Current objectives
 
@@ -11,10 +11,10 @@ The current stage provides:
 - Generic failure categories that are independent of a specific programming language.
 - A common signal-normalization layer that recognizes different technology-specific error spellings.
 - A YAML catalog containing classification signals and category rules only.
-- A GitHub Actions integration that classifies failed jobs and prepares a read-only AI investigation.
-- A read-only repository agent that investigates source files and workflow evidence.
+- A GitHub Actions integration that classifies failed jobs, checks the exact recovery recipe registry, and selects the next route.
+- A read-only repository agent that investigates only when the recovery resolver finds no applicable trusted recipe.
 
-The current stage does **not** execute remediation, request recovery approval, commit, push, or retry CI.
+The generic classifier does **not** select or authorize remediation. After classification, the Recovery Controller checks its exact-signature recipe registry. A matching `frontend_title_mismatch_v2` recipe is prepared and validated, then proceeds through two human approvals and controlled publishing. The AI investigator runs only when no applicable recipe is found, and remains read-only. A matched recipe that fails validation stops fail-closed; it does not silently fall back to AI or bypass approval. The platform does not retry arbitrary CI failures.
 
 ## 2. Architecture
 
@@ -35,10 +35,21 @@ Generic Failure Classification Controller
 Normalized category + signals + evidence
           |
           v
-Read-only Agentic AI investigation
+Recovery Controller / exact recipe resolver
+          |
+          +--------------------------+
+          |                          |
+          v                          v
+Applicable recipe found       No applicable recipe
+          |                          |
+          v                          v
+Isolated fix validation       Read-only Agentic AI investigation
+          |                          |
+          v                          v
+Two human approvals           Advisory diagnosis for engineering review
           |
           v
-Advisory diagnosis for engineering review
+Controlled publishing + post-recovery CI
 ```
 
 The classifier answers **what kind of failure signal was observed**. It does not claim to have proven the root cause and does not select or authorize a fix.
@@ -51,10 +62,11 @@ The classifier answers **what kind of failure signal was observed**. It does not
 | `classification/rule_loader.py` | Loads and validates the generic classification catalog. |
 | `classification/classifier.py` | Matches normalized signals to the highest-priority applicable category. |
 | `classification/models.py` | Defines the shared category, signal, evidence and result contracts. |
-| `analyzer.py` | Redacts logs, runs classification, and builds the analysis/report objects. |
+| `analyzer.py` | Redacts logs, runs classification, and marks the report as awaiting recovery resolution rather than directly routing it to AI. |
 | `integrations/github/` | Reads GitHub Actions run, job and log information. |
+| `recovery/lifecycle.py` | Resolves the exact allowlisted recipe, prepares and validates a candidate, emits approval evidence and performs post-approval patch review. |
 | `agent_framework/` | Provides the read-only LLM orchestration, provider integration, tools, temporary evidence store and context manager. |
-| `scripts/run_repository_agent.py` | Starts the read-only repository investigation from a classification report. |
+| `scripts/run_repository_agent.py` | Starts read-only investigation only from a triage report carrying an explicit `no_applicable_recipe` resolver decision. |
 
 ## 3. Generic classification model
 
@@ -165,20 +177,32 @@ Each failed job receives a `classification` object similar to:
 
 `confidence` is the configured rule confidence (`high`, `medium`, or `low`), not a statistically calibrated probability. The classification result contains no remediation authorization.
 
-## 5. Current recovery and investigation behavior
+## 5. Recovery and investigation behavior
 
-The Generic Failure Classification Controller is now the sole classification path. The old Node.js/npm rule catalog and its rule-driven title-mismatch remediation path have been removed.
+The generic classifier remains descriptive: it reports common failure categories and normalized signals, but does not select or authorize a fix. The Recovery Controller runs immediately after classification and checks the exact recipe registry before any AI investigation is started.
 
-Until the Repository Knowledge Manager and Shared Recovery Playbooks are implemented, failed jobs are routed to a **read-only AI investigation** after generic classification. This is deliberate: a generic category alone is not a safe recovery procedure.
+The controller currently supports one exact demonstration recipe: `frontend_title_mismatch_v2`. It only considers a single failed `Frontend CI` analysis on a `feature/*` branch when the generic report identifies `test_failure` / `generic_test_failure` / `test.execution_failed`, the failed step is `Run tests`, and the sanitized log excerpt contains the exact title-mismatch signature. If the exact recipe matches and isolated validation passes, the workflow skips AI and proceeds to approval. If no recipe applies, the workflow records `no_applicable_recipe` and starts read-only AI investigation. If a matched recipe fails validation, the job fails closed; it does not start AI and does not request approval.
 
-The AI investigation:
+For a matching failure, the resolver:
 
-- Receives the failed job context, sanitized log excerpt, generic category and normalized signals.
+- Checks out and verifies the exact failed source SHA in a disposable workspace.
+- Changes only `frontend/src/index.html`, `frontend/test/app.test.js`, and `frontend/test/known-issue-demo.test.js`.
+- Runs `npm test` and `npm run build` before requesting the first approval.
+- Produces a patch, validation report and hash-linked approval context as a short-lived artifact.
+- Does not commit, push, retry CI or persist investigation state.
+
+After the first human approval, the integration workflow reapplies the exact patch in a fresh workspace, checks the patch and file allowlist, reruns tests/build and produces patch-review evidence. A second human approval is required before the isolated controlled publisher can commit and push. The publisher verifies the source branch has not advanced, rechecks the reviewed patch and report hashes, and then explicitly dispatches and verifies post-recovery `frontend-ci.yml` for the new commit.
+
+This is one fixed demonstration recipe, not a general-purpose recovery engine. Generic classification rules are not remediation rules. A future repository Knowledge Manager and shared recovery playbooks remain separate work; this implementation does not promote evidence into persistent knowledge.
+
+The read-only AI investigation runs only after the resolver records `no_applicable_recipe`. It:
+
+- Receives the failed job context, sanitized log excerpt, generic category, normalized signals and explicit no-recipe decision.
 - Checks out the exact failed source commit without persisted Git credentials.
 - Uses read-only repository tools to list files, search source and inspect files.
 - Keeps its Evidence Store and Context Manager temporary and in-memory for that investigation.
 - Produces an advisory diagnosis and recommended engineering steps.
-- Cannot modify files, execute shell remediation, request recovery approval, commit, push, or retry CI.
+- Cannot modify files, execute shell remediation, request recovery approval, commit, push or retry CI.
 
 The `agent-investigation` GitHub Environment is a separate data-sharing gate for exposing repository evidence to the external LLM provider. It is not approval to remediate the application.
 
@@ -189,7 +213,9 @@ intelligent-cicd-recovery-ai/
 ├── .github/
 │   └── workflows/
 │       ├── frontend-ci.yml
-│       └── debug-frontend.yml
+│       ├── debug-frontend.yml
+│       ├── recovery-approval-integration.yml
+│       └── recovery-approval-gate.yml
 ├── cicd_recovery/
 │   ├── config/
 │   │   └── generic-classification-rules.yaml
@@ -292,15 +318,20 @@ Runs CI for the current Node.js sample application. The application is intention
 The sample integration:
 
 1. Waits for the `Frontend CI` run for the exact pushed commit SHA.
-2. Checks out the controller at the triggering revision.
-3. Installs the portable Python package.
-4. Runs generic failure classification using `config/generic-classification-rules.yaml`.
-5. Uploads the classification report.
-6. Prepares an engineering triage summary.
-7. Checks out the exact failed source commit read-only and runs the AI investigator behind the `agent-investigation` data-sharing environment.
-8. Uploads the advisory AI investigation report.
+2. Checks out the controller at the triggering revision and classifies the failed run using the generic classification catalog.
+3. Uploads the generic classification report and prepares an engineering triage summary.
+4. Runs the read-only AI investigator for the classified failure behind the separate `agent-investigation` data-sharing environment.
+5. Runs the independent known-recipe resolver. Unsupported failures remain ineligible and do not enter approval.
+6. For the exact supported title-mismatch signature, applies the candidate in a disposable checkout and requires `npm test` and `npm run build` to pass.
+7. Calls `recovery-approval-integration.yml` only when the recovery-validation job succeeds and outputs `candidate_prepared: true`.
 
-There are no remediation approval jobs, remediation execution jobs, commit/push jobs, or post-remediation CI retry jobs in this classification-focused workflow.
+### `recovery-approval-integration.yml`
+
+This reusable orchestration workflow performs the first `remediation-approval`, reapplies and revalidates the patch in a fresh workspace, creates patch-review evidence, performs the second `commit-approval`, then calls the isolated controlled publisher. The publisher alone has `contents: write`; it verifies the branch head and artifact digests before commit/push. A separate post-recovery job explicitly dispatches and verifies `frontend-ci.yml` for the published commit.
+
+### `recovery-approval-gate.yml`
+
+This reusable workflow verifies the approval-context identity, actual patch and report SHA-256 digests, required validation results and (for the commit stage) review evidence. It uses the GitHub Environments `remediation-approval` and `remediation-commit-approval`, and a watchdog fails closed on rejection, timeout or an unverifiable Environment approval. The callers grant `actions: write` for the watchdog; the gate does not receive `contents: write`.
 
 ### Required GitHub configuration for AI investigation
 
@@ -321,16 +352,16 @@ The Groq provider adapter obtains the model ID from configuration. Token usage i
 - Evidence Store, Context Manager and agent state exist in memory for the current investigation only.
 - No persistent investigation checkpointing is implemented.
 - No Knowledge Manager or cross-repository shared playbook registry is implemented yet.
-- No automated remediation, approval, commit, push, deployment or CI retry is enabled by this phase.
+- The only enabled recovery recipe is the exact allowlisted frontend title-mismatch demonstration. Other failures remain read-only.
+- Only the controlled publisher receives `contents: write`; validation and review jobs remain read-only.
+- No deployment, automatic provider/model failover, persistent investigation checkpoint or Knowledge Manager promotion is enabled.
 
-## 10. Planned development stages
+## 10. Next development stages
 
-1. Complete and validate the language-independent failure taxonomy with fixtures from multiple technologies.
-2. Add a technology-neutral diagnostic contract and routing interface.
-3. Implement a repository-scoped Knowledge Manager that stores only human-approved and successfully verified recovery procedures.
-4. Add shared recovery playbooks for procedures proven reusable across repositories.
-5. Build generic recovery controllers, isolated execution, validation and rollback.
-6. Integrate human approval, controlled publishing and exact post-recovery CI verification.
-7. Add a scheduled Knowledge Promotion Engine to generalize approved repository knowledge into shared playbooks through review and cross-project validation.
+1. Expand the recipe catalog only through separately reviewed, narrow, test-backed recovery procedures; do not put remediation commands in generic classification YAML.
+2. Add a repository-scoped Knowledge Manager that stores only human-approved and successfully verified recovery procedures.
+3. Add shared recovery playbooks for procedures proven reusable across repositories.
+4. Add further technology-specific isolated executors and validation profiles with rollback and strict allowlists.
+5. Add an independently reviewed Knowledge Promotion Engine after post-recovery CI proof.
 
-The order is intentional: classification is the common contract that the later knowledge and recovery components will consume.
+The current workflow is a controlled first recovery path, not a general-purpose auto-healing platform.

@@ -94,9 +94,9 @@ def _print_report_summary(report: dict[str, Any]) -> None:
         )
         signal_ids = [signal.get("signal_id") for signal in classification.get("signals", [])]
         print("Signals    : " + (", ".join(signal_ids) or "none"))
-        print("Route      : read-only failure investigation")
-        print("Approval   : not requested")
-        print("Recovery   : disabled")
+        print("Route      : pending recovery recipe resolution")
+        print("AI fallback: only when no applicable trusted recipe is found")
+        print("Approval   : not requested by classification")
 
 
 def _append_github_step_summary(report: dict[str, Any]) -> None:
@@ -112,8 +112,9 @@ def _append_github_step_summary(report: dict[str, Any]) -> None:
         f"- **Run:** [{run.get('id', 'unknown')}]({run.get('html_url', '')})",
         f"- **Conclusion:** {run.get('conclusion', 'unknown')}",
         "- **Classification:** language-independent generic taxonomy",
-        "- **Recovery execution:** disabled",
-        "- **Human approval:** not requested",
+        "- **Recovery resolution:** required before final route selection",
+        "- **AI investigation:** conditional read-only fallback when no applicable recipe is found",
+        "- **Human approval:** not requested by classification",
         "",
     ]
     for analysis in report.get("analyses", []):
@@ -133,7 +134,7 @@ def _append_github_step_summary(report: dict[str, Any]) -> None:
             f"- **Confidence:** `{result.get('confidence', 'unknown')}`",
             f"- **Matched generic rules:** {', '.join(result.get('matched_rule_ids', [])) or 'none'}",
             f"- **Normalized signals:** {signals}",
-            "- **Next route:** read-only AI investigation; the independent recovery resolver can only match a separately allowlisted exact recipe.",
+            "- **Next route:** resolve an exact allowlisted recovery recipe first; use read-only AI only when no applicable recipe is found.",
             "",
             "#### Sanitized log excerpt",
             "",
@@ -176,7 +177,8 @@ def command_diagnose_fixture(args: argparse.Namespace) -> int:
         "fixture": log_path.name,
         "analyses": [analysis],
         "routing": {
-            "failure_investigation_required": True,
+            "recovery_resolution_required": True,
+            "failure_investigation_required": False,
             "human_approval_required": False,
             "remediation_allowed": False,
             "commit_allowed": False,
@@ -195,7 +197,7 @@ def command_diagnose_fixture(args: argparse.Namespace) -> int:
         print(f"\nReport written to: {output_path}")
     else:
         print("\nJSON report:\n" + json.dumps(report, indent=2, ensure_ascii=False))
-    print("\nNo remediation, approval request, retry, or GitHub write was performed.")
+    print("\nRecovery recipe resolution is still required; no AI investigation or remediation was started by classification.")
     return 0
 
 

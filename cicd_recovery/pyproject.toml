@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "intelligent-cicd-recovery-local"
 version = "0.3.0"
-description = "Language-independent CI/CD failure classification and read-only investigation platform"
+description = "CI/CD failure classification, read-only investigation and bounded approved recovery workflows"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
