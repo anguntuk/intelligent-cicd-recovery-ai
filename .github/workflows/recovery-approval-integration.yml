@@ -115,6 +115,39 @@ jobs:
         working-directory: source/frontend
         run: npm ci --no-audit --no-fund
 
+      - name: Restore generated Python build metadata and verify clean source
+        working-directory: source
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+
+          ACTUAL_SOURCE_SHA=$(git rev-parse HEAD)
+          [[ "$ACTUAL_SOURCE_SHA" == "$SOURCE_SHA" ]] || {
+            echo "::error::Source SHA changed during patch-review dependency setup."
+            exit 1
+          }
+
+          # `pip install .` rebuilds setuptools metadata inside this checkout.
+          # Restore only those known generated, tracked files and remove the
+          # untracked build output. Never run a broad `git clean` here.
+          if git ls-files --error-unmatch \
+            cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/PKG-INFO \
+            >/dev/null 2>&1; then
+            git restore --source="$SOURCE_SHA" --worktree -- \
+              cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/
+          fi
+          rm -rf -- cicd_recovery/build/
+
+          STATUS=$(git status --porcelain=v1 --untracked-files=all)
+          if [[ -n "$STATUS" ]]; then
+            echo "::error::Patch-review source workspace is not clean after dependency setup."
+            printf '%s\n' "$STATUS"
+            exit 1
+          fi
+          echo "Patch-review source workspace is clean at $SOURCE_SHA."
+
       - name: Reapply candidate, revalidate and review patch
         working-directory: source/cicd_recovery
         shell: bash
