@@ -448,11 +448,11 @@ jobs:
           
           # Preflight 2: resolve the active workflow by its registered path.
           # This avoids depending on filename lookup in the dispatch call.
-          if ! WORKFLOWS_JSON=$(gh api \
+          if ! WORKFLOWS_JSON=$(gh api --method GET \
             "repos/${REPOSITORY}/actions/workflows" \
             -F per_page=100 2>"$API_ERROR"); then
             cat "$API_ERROR" >&2
-            echo "::error::Cannot list repository workflows. Check Actions read/write permissions and repository Actions access."
+            echo "::error::Cannot list repository workflows. Check the GitHub API response above; verify the repository input, token access, and Actions read permission."
             exit 1
           fi
           
@@ -559,13 +559,13 @@ jobs:
                 continue
               fi
             else
-              if ! RUNS_JSON=$(gh api \
+              if ! RUNS_JSON=$(gh api --method GET \
                 "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs" \
                 -f branch="$SOURCE_BRANCH" \
                 -f event=workflow_dispatch \
                 -F per_page=100 2>"$API_ERROR"); then
                 cat "$API_ERROR" >&2
-                echo "::error::Dispatch was accepted, but Frontend CI runs cannot be listed. Check Actions read permission."
+                echo "::error::Dispatch was accepted, but Frontend CI runs cannot be listed. Check the GitHub API response above and verify Actions read permission."
                 exit 1
               fi
           
