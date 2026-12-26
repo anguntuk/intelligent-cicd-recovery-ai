@@ -257,7 +257,7 @@ Active GitHub Actions workflow files remain under the repository-root `.github/w
 
 - Python 3.11 or newer.
 - GitHub Actions access with an Actions-read token for GitHub-hosted diagnosis.
-- Groq API key and configured Groq model for the optional read-only AI investigation.
+- For the optional read-only AI investigation, configure `LLM_PROVIDER` and `LLM_MODEL`; provider credentials use GitHub Secrets or cloud-native identity. Amazon Bedrock setup is documented in [Bedrock provider setup](docs/bedrock-provider-setup.md).
 - Node.js is needed only for the current sample `frontend/` application, not for the generic Python classifier.
 
 ### Install for local development
@@ -335,13 +335,18 @@ This reusable workflow verifies the approval-context identity, actual patch and 
 
 ### Required GitHub configuration for AI investigation
 
-Configure:
+Configure these repository variables:
 
-- Repository secret: `GROQ_API_KEY`.
-- Repository variable: `GROQ_MODEL` (for example, a Groq-supported model ID).
-- GitHub Environment: `agent-investigation`, with its required reviewers/data-sharing protections as appropriate.
+- `LLM_PROVIDER`: `groq` or `bedrock`.
+- `LLM_MODEL`: model ID, deployment ID, or provider-supported inference profile ID/ARN.
+- `LLM_REGION`: required for Bedrock; optional for providers that do not use AWS Regions.
+- `LLM_BASE_URL`: optional custom endpoint.
+- `AWS_ROLE_TO_ASSUME`: required for Bedrock GitHub OIDC authentication.
+- `LLM_API_VERSION`: optional provider-specific API version.
 
-The Groq provider adapter obtains the model ID from configuration. Token usage is reported per investigation when the provider supplies it. Provider-native rate limits and context limits still apply; the application does not impose an independent token budget or model-switching policy.
+For Groq, configure the `LLM_API_KEY` repository secret (the legacy `GROQ_API_KEY` secret remains supported during migration). For Bedrock, the workflow assumes `AWS_ROLE_TO_ASSUME` using GitHub OIDC; no long-lived AWS access key is stored in GitHub. Configure the `agent-investigation` GitHub Environment and an IAM trust policy restricted to this repository/environment. See [Bedrock provider setup](docs/bedrock-provider-setup.md) for the IAM trust and `bedrock:InvokeModel` policy examples.
+
+Provider and model selection is read from configuration through `create_provider_from_environment()`. The investigation agent and orchestrator use the common `LLMProvider` contract. The Bedrock adapter uses the Converse API and normalizes tool use, text responses, finish reasons, usage, and AWS errors. The adapter does not set inference token caps or change model-native inference defaults. Provider-native model/context/service limits still apply; the application does not impose an independent token budget, prompt truncation, or request-rate limiter, and it does not silently switch models or providers.
 
 ## 9. Security boundaries
 

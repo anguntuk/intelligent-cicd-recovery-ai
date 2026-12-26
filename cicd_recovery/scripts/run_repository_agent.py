@@ -12,7 +12,7 @@ from agent_framework.core.evidence_store import EvidenceStore
 from agent_framework.core.models import AgentMessage, MessageRole
 from agent_framework.core.orchestrator import AgentOrchestrator
 from agent_framework.core.state import AgentState
-from agent_framework.providers.groq_provider import GroqProvider
+from agent_framework.providers.factory import create_provider_from_environment
 from agent_framework.providers.resilience import ResilientLLMProvider
 from agent_framework.safety.policy import SafetyPolicy
 from agent_framework.tools.evidence_tools import GetEvidenceTool, ListEvidenceTool
@@ -144,13 +144,15 @@ def main() -> int:
     repo_root = Path(_required_env("AGENT_REPO_ROOT")).resolve()
     failure_context = Path(_required_env("AGENT_FAILURE_CONTEXT")).resolve()
     output_dir = Path(os.environ.get("AGENT_OUTPUT_DIR", "agent-investigation")).resolve()
+    # Provider/model selection is configuration-driven. The investigation
+    # agent and orchestrator remain unaware of the selected provider.
+    provider_name = (os.environ.get("LLM_PROVIDER") or "groq").strip().casefold()
     model = (
-        os.environ.get("AGENT_MODEL", "").strip()
-        or os.environ.get("GROQ_MODEL", "").strip()
+        os.environ.get("LLM_MODEL", "").strip()
+        or (os.environ.get("GROQ_MODEL", "").strip() if provider_name == "groq" else "")
     )
     if not model:
-        raise ValueError("Set AGENT_MODEL (or GROQ_MODEL for backward compatibility)")
-    api_key = _required_env("GROQ_API_KEY")
+        raise ValueError("Set LLM_MODEL to the configured model ID")
 
     if not repo_root.is_dir():
         raise ValueError(f"Repository directory does not exist: {repo_root}")
@@ -191,7 +193,7 @@ def main() -> int:
         policy=SafetyPolicy(),
     )
 
-    adapter = GroqProvider(model=model, api_key=api_key)
+    adapter = create_provider_from_environment()
     provider = ResilientLLMProvider(adapter)
     inline_result_chars = int(
         os.environ.get("AGENT_INLINE_TOOL_RESULT_CHARS", "6000")

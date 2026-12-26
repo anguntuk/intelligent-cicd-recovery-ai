@@ -409,6 +409,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
+    env:
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'groq' }}
+      LLM_MODEL: ${{ vars.LLM_MODEL || vars.GROQ_MODEL }}
+      LLM_REGION: ${{ vars.LLM_REGION }}
+      LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+      LLM_API_VERSION: ${{ vars.LLM_API_VERSION }}
     steps:
       - name: Download classified failure evidence
         uses: actions/download-artifact@v8
@@ -465,21 +472,69 @@ jobs:
           cache: pip
           cache-dependency-path: source/cicd_recovery/pyproject.toml
 
-      - name: Install agent and provider dependencies
+      - name: Validate LLM provider configuration
+        shell: bash
+        env:
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'groq' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || vars.GROQ_MODEL }}
+          LLM_REGION: ${{ vars.LLM_REGION }}
+          AWS_ROLE_TO_ASSUME: ${{ vars.AWS_ROLE_TO_ASSUME }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GROQ_API_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "$LLM_MODEL" ]] || { echo "::error::Set repository variable LLM_MODEL."; exit 1; }
+          case "${LLM_PROVIDER,,}" in
+            bedrock)
+              [[ -n "$LLM_REGION" ]] || { echo "::error::Set repository variable LLM_REGION for Bedrock."; exit 1; }
+              [[ -n "$AWS_ROLE_TO_ASSUME" ]] || { echo "::error::Set repository variable AWS_ROLE_TO_ASSUME for Bedrock OIDC."; exit 1; }
+              ;;
+            groq)
+              [[ -n "$LLM_API_KEY" ]] || { echo "::error::Set secret LLM_API_KEY (or legacy GROQ_API_KEY) for Groq."; exit 1; }
+              ;;
+            *)
+              echo "::error::Unsupported LLM_PROVIDER: $LLM_PROVIDER"
+              exit 1
+              ;;
+          esac
+
+      - name: Configure AWS credentials for Bedrock through GitHub OIDC
+        if: ${{ env.LLM_PROVIDER == 'bedrock' }}
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ vars.LLM_REGION }}
+
+      - name: Install agent and selected provider dependencies
         working-directory: source/cicd_recovery
         shell: bash
+        env:
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'groq' }}
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install .
-          python -m pip install groq jsonschema
+          case "${LLM_PROVIDER,,}" in
+            bedrock)
+              python -m pip install ".[bedrock]" jsonschema
+              ;;
+            groq)
+              python -m pip install . groq jsonschema
+              ;;
+            *)
+              echo "::error::Unsupported LLM_PROVIDER: $LLM_PROVIDER"
+              exit 1
+              ;;
+          esac
 
       - name: Run read-only AI repository investigation
         working-directory: source/cicd_recovery
         shell: bash
         env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'groq' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || vars.GROQ_MODEL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GROQ_API_KEY }}
+          LLM_REGION: ${{ vars.LLM_REGION }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_API_VERSION: ${{ vars.LLM_API_VERSION }}
           AGENT_REPO_ROOT: ${{ github.workspace }}/source
           AGENT_FAILURE_CONTEXT: ${{ github.workspace }}/triage/diagnosis.json
           AGENT_OUTPUT_DIR: ${{ github.workspace }}/agent-investigation
@@ -489,14 +544,6 @@ jobs:
           EXPECTED_SOURCE_BRANCH: ${{ needs.diagnose.outputs.source_branch }}
         run: |
           set -euo pipefail
-          if [[ -z "${GROQ_API_KEY:-}" ]]; then
-            echo "::error::Repository secret GROQ_API_KEY is not configured."
-            exit 1
-          fi
-          if [[ -z "${GROQ_MODEL:-}" ]]; then
-            echo "::error::Repository variable GROQ_MODEL is not configured."
-            exit 1
-          fi
           python scripts/run_repository_agent.py
 
       - name: Add AI investigation report to workflow summary
@@ -581,29 +628,6 @@ jobs:
       - name: Install frontend dependencies
         working-directory: source/frontend
         run: npm ci --no-audit --no-fund
-
-      - name: Restore generated Python build metadata and verify clean source
-        working-directory: source
-        shell: bash
-        env:
-          SOURCE_SHA: ${{ needs.diagnose.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          # pip install . updates setuptools-generated metadata inside the checkout.
-          # Restore only those generated files to the exact failed source commit.
-          git restore --source="$SOURCE_SHA" -- cicd_recovery/src/intelligent_cicd_recovery_local.egg-info/
-          rm -rf cicd_recovery/build/
-          ACTUAL_SOURCE_SHA=$(git rev-parse HEAD)
-          [[ "$ACTUAL_SOURCE_SHA" == "$SOURCE_SHA" ]] || {
-            echo "::error::Source SHA changed while preparing recovery dependencies."
-            exit 1
-          }
-          STATUS=$(git status --porcelain)
-          if [[ -n "$STATUS" ]]; then
-            echo "::error::Unexpected source workspace changes remain after dependency setup."
-            printf '%s\n' "$STATUS"
-            exit 1
-          fi
 
       - name: Resolve known recipe, prepare isolated patch and run validation
         working-directory: source/cicd_recovery

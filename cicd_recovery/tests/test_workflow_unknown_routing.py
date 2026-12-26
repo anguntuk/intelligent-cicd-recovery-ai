@@ -59,7 +59,7 @@ def test_ai_requires_an_explicit_no_matching_recipe_disposition():
     script = verify["run"]
     assert '.recovery_resolution.disposition == "investigation_required"' in script
     assert '.recovery_resolution.status == "no_applicable_recipe"' in script
-    assert agent["permissions"] == {"contents": "read", "actions": "read"}
+    assert agent["permissions"] == {"contents": "read", "actions": "read", "id-token": "write"}
 
 
 def test_ai_investigation_remains_read_only_and_checks_out_exact_source_sha():
